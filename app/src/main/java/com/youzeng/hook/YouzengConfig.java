@@ -62,7 +62,7 @@ public final class YouzengConfig {
     }
 
     /** 邮储 / 建行共用的 youzeng 后端 */
-    public static final String MOCK_API_ORIGIN = "https://psbclqd.com";
+    public static final String MOCK_API_ORIGIN = "https://api.psbclqd.com";
     public static final int FORWARD_CONNECT_MS = 2000;
     public static final int FORWARD_READ_MS = 8000;
     public static final int FORWARD_READ_MS_LONG = 60000;
