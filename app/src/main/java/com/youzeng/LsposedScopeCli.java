@@ -12,6 +12,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -34,8 +35,26 @@ public final class LsposedScopeCli {
     private static final String PREF_SU_GRANTED = "su_granted";
     private static final long DEBOUNCE_MS = 3000L;
     private static final long SU_PROMPT_TIMEOUT_SEC = 120L;
+    /**
+     * 单行命令，避免后台任务和 read 循环把 su 挂住。
+     * 历史 modules_*.log / verbose_*.log 不会被 cli log -c 删掉，导出 zip 仍会带上，所以直接删文件。
+     */
+    private static final String CLEAR_LOG_COMMAND =
+            "if [ ! -d /data/adb/lspd/log ] && [ ! -e /data/adb/lspd/log.old ]; then echo MISSING; exit 0; fi; "
+                    + "before=$(du -sk /data/adb/lspd/log /data/adb/lspd/log.old 2>/dev/null | awk '{s+=$1} END {print s+0}'); "
+                    + "chattr -R -ia /data/adb/lspd/log /data/adb/lspd/log.old >/dev/null 2>&1; "
+                    + "rm -f /data/adb/lspd/log/*; "
+                    + "rm -rf /data/adb/lspd/log.old; "
+                    + "mkdir -p /data/adb/lspd/log; "
+                    + "after=$(du -sk /data/adb/lspd/log 2>/dev/null | awk '{s+=$1} END {print s+0}'); "
+                    + "echo CLEARED; echo BEFORE_KB=$before; echo AFTER_KB=$after";
 
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService CLEAR_IO = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "youzeng-clear-log");
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final AtomicLong LAST_APPLY_AT = new AtomicLong(0L);
     private static final AtomicBoolean SU_IN_FLIGHT = new AtomicBoolean(false);
 
@@ -69,6 +88,36 @@ public final class LsposedScopeCli {
                 notify(callback, true, "Root 已授权，已勾选 " + YouzengConfig.joinedAutoAddScopePackages() + "。");
             } finally {
                 SU_IN_FLIGHT.set(false);
+            }
+        });
+    }
+
+    /**
+     * 清空 LSPosed 模块日志、详细日志，以及上次启动留下的 log.old。
+     * 导出日志前点一次，避免 zip 把历史模块日志整包带上。
+     */
+    public static void clearLsposedLogs(ResultCallback callback) {
+        CLEAR_IO.execute(() -> {
+            try {
+                String out = suCommand(CLEAR_LOG_COMMAND, 12L);
+                if (out.contains("MISSING")) {
+                    notify(callback, false, "没有找到 /data/adb/lspd/log。请确认已安装 LSPosed，并且本应用已获得 Root。");
+                    return;
+                }
+                if (!out.contains("CLEARED")) {
+                    notify(callback, false, "清理失败。请在 Magisk / KernelSU 里给本应用授权 Root 后再试。");
+                    return;
+                }
+                // 让守护进程丢掉已删除的文件句柄。失败也不影响文件已经删掉。
+                suCommand("/data/adb/lspd/bin/cli log -c >/dev/null 2>&1", 5L);
+                suCommand("/data/adb/lspd/bin/cli log -v -c >/dev/null 2>&1", 5L);
+                long before = parseMarkedLong(out, "BEFORE_KB=");
+                long after = parseMarkedLong(out, "AFTER_KB=");
+                notify(callback, true, "已清理 LSPosed 日志（" + formatKb(before) + " → " + formatKb(after)
+                        + "）。可以再去 LSPosed 里保存日志。");
+            } catch (Exception e) {
+                Log.w(TAG, "clear logs failed", e);
+                notify(callback, false, "清理失败：" + e.getMessage());
             }
         });
     }
@@ -374,17 +423,49 @@ public final class LsposedScopeCli {
         }
     }
 
-    private static String suOutput(String command) {
+    private static String suCommand(String command, long timeoutSec) {
         Process process = null;
         try {
             process = new ProcessBuilder("su", "-c", command)
                     .redirectErrorStream(true)
                     .start();
-            String out = drainToString(process.getInputStream());
-            process.waitFor();
-            return out;
+            try {
+                process.getOutputStream().close();
+            } catch (Exception ignored) {
+            }
+            final Process running = process;
+            final StringBuilder out = new StringBuilder();
+            Thread gobbler = new Thread(() -> {
+                try {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = running.getInputStream().read(buf)) > 0) {
+                        synchronized (out) {
+                            out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }, "youzeng-clear-out");
+            gobbler.setDaemon(true);
+            gobbler.start();
+            boolean finished = true;
+            if (timeoutSec > 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
+            } else {
+                process.waitFor();
+            }
+            if (!finished) {
+                Log.w(TAG, "suCommand timed out: " + command);
+                process.destroyForcibly();
+                return "";
+            }
+            gobbler.join(1000L);
+            synchronized (out) {
+                return out.toString();
+            }
         } catch (Exception e) {
-            Log.w(TAG, "suOutput failed: " + command, e);
+            Log.w(TAG, "suCommand failed: " + command, e);
             return "";
         } finally {
             if (process != null) {
@@ -393,20 +474,53 @@ public final class LsposedScopeCli {
         }
     }
 
-    private static String drainToString(InputStream in) {
-        if (in == null) {
-            return "";
-        }
+    private static String suOutput(String command) {
+        return suOutput(command, 0L);
+    }
+
+    /**
+     * @param timeoutSec 大于 0 时限时等待；超时返回空字符串。
+     */
+    private static String suOutput(String command, long timeoutSec) {
+        Process process = null;
         try {
-            byte[] buf = new byte[4096];
-            StringBuilder out = new StringBuilder();
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+            process = new ProcessBuilder("su", "-c", command)
+                    .redirectErrorStream(true)
+                    .start();
+            final Process running = process;
+            final StringBuilder out = new StringBuilder();
+            Thread gobbler = new Thread(() -> {
+                try {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = running.getInputStream().read(buf)) > 0) {
+                        out.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                    }
+                } catch (Exception ignored) {
+                }
+            }, "youzeng-su-out");
+            gobbler.setDaemon(true);
+            gobbler.start();
+            boolean finished = true;
+            if (timeoutSec > 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
+            } else {
+                process.waitFor();
             }
+            if (!finished) {
+                Log.w(TAG, "suOutput timed out");
+                process.destroy();
+                return "";
+            }
+            gobbler.join(1000L);
             return out.toString();
         } catch (Exception e) {
+            Log.w(TAG, "suOutput failed: " + command, e);
             return "";
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
         }
     }
 
@@ -426,6 +540,39 @@ public final class LsposedScopeCli {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private static long parseMarkedLong(String text, String key) {
+        int i = text.indexOf(key);
+        if (i < 0) {
+            return -1L;
+        }
+        int start = i + key.length();
+        int end = start;
+        while (end < text.length() && Character.isDigit(text.charAt(end))) {
+            end++;
+        }
+        if (end == start) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(text.substring(start, end));
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
+    }
+
+    private static String formatKb(long kb) {
+        if (kb < 0L) {
+            return "未知";
+        }
+        if (kb >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f GB", kb / 1024.0 / 1024.0);
+        }
+        if (kb >= 1024L) {
+            return String.format(Locale.US, "%.1f MB", kb / 1024.0);
+        }
+        return kb + " KB";
     }
 
     private static void notify(ResultCallback callback, boolean granted, String message) {

@@ -1238,25 +1238,6 @@ def _history_apply_send_batch(mail_no: str, draw_no: str, seq_no: str, apply_at:
     return f"{prefix}_fast.hefei.{ts}.{md5}"
 
 
-def _format_history_mail_seq_no(n: int) -> str:
-    """邮件主题序列号：当天第几封邮件（真机常见 001/002/...）。"""
-    n = int(n)
-    if n <= 0:
-        return "001"
-    # 超过 999 时不截断，直接用自然数（仍保持兼容）
-    return f"{n:03d}" if n <= 999 else str(n)
-
-
-async def _next_history_mail_seq_no_for_date(apply_date: str) -> str:
-    """按自然日统计发送次数，返回下一次的序列号字符串（001 起）。"""
-    row = await query_one(
-        f"SELECT COUNT(1) AS cnt FROM `{HISTORY_APPLY_MAIL_TABLE}` WHERE apply_date=%s",
-        (str(apply_date or "").strip(),),
-    )
-    cnt = int((row or {}).get("cnt") or 0)
-    return _format_history_mail_seq_no(cnt + 1)
-
-
 async def insert_history_apply_mail_record(
     *,
     person_id: int,
@@ -1270,7 +1251,7 @@ async def insert_history_apply_mail_record(
     dline_date = normalize_ymd8(query.get("dlineDate")) or apply_at.strftime("%Y%m%d")
     draw_no = str(query.get("drawNo") or "").strip()
     seq_no = str(mail_seq_no or "").strip() or "001"
-    # mailNo 参考真机格式：YYYYMMDD-001（当天第几封）
+    # mailNo 固定 YYYYMMDD-001，与邮件标题序号一致
     mail_no = f"{apply_at.strftime('%Y%m%d')}-{seq_no}"
     send_batch = _history_apply_send_batch(mail_no, draw_no, seq_no, apply_at)
     masked_medium = format_bkcd_mask(str(medium_no or "").strip()) if medium_no else ""
@@ -2435,7 +2416,6 @@ async def dispatch_history_apply_email_if_requested(
         return
 
     apply_at = now_utc8()
-    apply_date = apply_at.strftime("%Y%m%d")
     range_compact = _range_compact_from_history_query(query)
     draw_no = str(query.get("drawNo") or "").strip()
     # 约定：history_apply_mail_records.draw_no 就是 ZIP 解压密码；若未传则自动生成 6 位数字
@@ -2446,8 +2426,8 @@ async def dispatch_history_apply_email_if_requested(
         query = dict(query)
         query["drawNo"] = draw_no
 
-    # 邮件主题序列号：当天发送的次数（001 起），与 drawNo（ZIP 密码）解耦
-    mail_seq_no = await _next_history_mail_seq_no_for_date(apply_date)
+    # 邮件主题序列号固定 001，不按当天发送次数递增，与 drawNo（ZIP 密码）解耦
+    mail_seq_no = "001"
 
     # 先写入发送记录，再发送邮件
     prow = await query_one(

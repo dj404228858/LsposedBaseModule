@@ -64,6 +64,13 @@ public final class YouzengPsbcHelpers {
                 || (s.contains("txTrsfQry") && s.contains("T080233"));
     }
 
+    /** 转账汇款页最近收款人 qryLatestPayees / T080003 */
+    public static boolean isQryLatestPayeesTargetUrl(String u) {
+        String s = u != null ? u : "";
+        return s.contains(PsbcConfig.MOCK_QRY_LATEST_PAYEES_API)
+                || (s.contains("qryLatestPayees") && s.contains("T080003"));
+    }
+
     public static boolean isQryTopDtlListTargetUrl(String u) {
         String s = u != null ? u : "";
         return s.contains(PsbcConfig.MOCK_QRY_TOP_DTL_LIST_API)

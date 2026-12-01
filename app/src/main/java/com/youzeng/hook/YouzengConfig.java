@@ -20,6 +20,12 @@ public final class YouzengConfig {
     public static final String MODULE_PREFS_NAME = "youzeng_settings";
     public static final String PREF_KEY_MOCK_DEVICE_DID = "mock_device_did";
 
+    /**
+     * 内存 DEX dump。只改这一处，然后重新编译安装。
+     * {@code true} 打开，{@code false} 关闭。不要做成界面开关。
+     */
+    public static final boolean DUMP_DEX = false;
+
     /** 模块进程保存 did 后显式通知目标进程（目标已在运行时立刻生效，并写入 target_mirror） */
     public static final String ACTION_MOCK_DEVICE_DID = "com.youzeng.action.MOCK_DEVICE_DID";
     public static final String PERMISSION_UPDATE_DID = "com.youzeng.permission.UPDATE_DID";

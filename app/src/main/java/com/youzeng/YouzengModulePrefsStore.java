@@ -5,10 +5,16 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.system.Os;
 import android.util.Log;
+import android.util.Xml;
 
 import com.youzeng.hook.YouzengConfig;
 
+import org.xmlpull.v1.XmlPullParser;
+
 import java.io.File;
+import java.io.FileInputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 模块 App 进程内使用，不依赖 Xposed API。
@@ -38,16 +44,115 @@ public final class YouzengModulePrefsStore {
     }
 
     public static String loadDid(Context context) {
-        String exported = trimToNull(openExportable(context).getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null));
-        String legacy = trimToNull(openLegacy(context).getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null));
-        String chosen = exported != null ? exported : legacy;
-        if (chosen == null) {
-            return YouzengConfig.DEFAULT_MOCK_DEVICE_DID;
+        String stored = loadStoredDid(context);
+        return stored != null ? stored : YouzengConfig.DEFAULT_MOCK_DEVICE_DID;
+    }
+
+    /**
+     * 模块进程里真正落过盘的 did。
+     * 未保存过时返回 null，调用方不要把默认值 1001 写回去。
+     * <p>
+     * 模块界面写入的 WORLD_READABLE 配置是权威值，1001 也算用户显式保存。
+     * 只有这份还没有值时，才从旧文件里挑一个非默认号。
+     */
+    public static String loadStoredDid(Context context) {
+        if (context == null) {
+            return null;
         }
-        if (exported == null && legacy != null) {
-            saveDid(context, chosen, false);
+        String exported = trimToNull(openExportable(context).getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null));
+        if (exported != null) {
+            String legacy = trimToNull(openLegacy(context).getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null));
+            if (!exported.equals(legacy)) {
+                try {
+                    openLegacy(context).edit()
+                            .putString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, exported)
+                            .commit();
+                } catch (Throwable ignored) {
+                }
+            }
+            return exported;
+        }
+        String legacy = trimToNull(openLegacy(context).getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null));
+        String raw = readDidFromPrefsFiles(context);
+        String chosen = preferConfiguredDid(legacy, raw);
+        if (chosen == null) {
+            return null;
+        }
+        saveDid(context, chosen, false);
+        return chosen;
+    }
+
+    /**
+     * 多个来源里优先取用户设置过的非默认 did。全是默认值时才返回默认值。
+     */
+    public static String preferConfiguredDid(String... values) {
+        String first = null;
+        if (values == null) {
+            return null;
+        }
+        for (String value : values) {
+            String trimmed = trimToNull(value);
+            if (trimmed == null) {
+                continue;
+            }
+            if (first == null) {
+                first = trimmed;
+            }
+            if (!YouzengConfig.DEFAULT_MOCK_DEVICE_DID.equals(trimmed)) {
+                return trimmed;
+            }
+        }
+        return first;
+    }
+
+    public static String readDidFromPrefsXml(File file) {
+        if (file == null || !file.isFile() || !file.canRead()) {
+            return null;
+        }
+        try (FileInputStream in = new FileInputStream(file)) {
+            XmlPullParser parser = Xml.newPullParser();
+            parser.setInput(in, "UTF-8");
+            int event = parser.getEventType();
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG && "string".equals(parser.getName())) {
+                    String name = parser.getAttributeValue(null, "name");
+                    if (YouzengConfig.PREF_KEY_MOCK_DEVICE_DID.equals(name)) {
+                        return trimToNull(parser.nextText());
+                    }
+                }
+                event = parser.next();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String readDidFromPrefsFiles(Context context) {
+        List<File> files = new ArrayList<>();
+        addPrefsFile(files, context);
+        try {
+            Context de = context.createDeviceProtectedStorageContext();
+            if (de != null) {
+                addPrefsFile(files, de);
+            }
+        } catch (Throwable ignored) {
+        }
+        String chosen = null;
+        for (File file : files) {
+            chosen = preferConfiguredDid(chosen, readDidFromPrefsXml(file));
         }
         return chosen;
+    }
+
+    private static void addPrefsFile(List<File> files, Context context) {
+        if (context == null || context.getApplicationInfo() == null) {
+            return;
+        }
+        String dataDir = context.getApplicationInfo().dataDir;
+        if (dataDir == null || dataDir.isEmpty()) {
+            return;
+        }
+        files.add(new File(dataDir, "shared_prefs/" + YouzengConfig.MODULE_PREFS_NAME + ".xml"));
     }
 
     public static void saveDid(Context context, String did) {

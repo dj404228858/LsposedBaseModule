@@ -11,10 +11,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Process;
 
+import com.youzeng.YouzengModulePrefsStore;
+
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XSharedPreferences;
@@ -27,11 +31,11 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * <p>
  * 读取顺序：
  * <ol>
- *   <li>{@link XSharedPreferences}（LSPosed {@code xposedsharedprefs} 路径 + 模块 dataDir）</li>
- *   <li>ContentResolver 查询 {@link YouzengConfig#CONFIG_PROVIDER_AUTHORITY}</li>
+ *   <li>ContentResolver 查询 {@link YouzengConfig#CONFIG_PROVIDER_AUTHORITY}（模块进程读自己的配置，权威来源）</li>
+ *   <li>{@link XSharedPreferences} 与模块 prefs xml。多份文件取修改时间最新的一份，1001 也算用户显式设置</li>
  *   <li>目标进程内镜像 prefs（含模块 App 广播推送的 did）</li>
  *   <li>进程内内存缓存</li>
- *   <li>最后 {@link YouzengConfig#DEFAULT_MOCK_DEVICE_DID}</li>
+ *   <li>最后 {@link YouzengConfig#DEFAULT_MOCK_DEVICE_DID}。读取失败时不会把默认值写进镜像</li>
  * </ol>
  */
 public final class YouzengModulePrefs {
@@ -62,6 +66,7 @@ public final class YouzengModulePrefs {
 
     private static volatile boolean didReceiverRegistered = false;
     private static volatile boolean xspDiagLogged = false;
+    private static volatile boolean providerDiagLogged = false;
 
     private YouzengModulePrefs() {
     }
@@ -115,41 +120,40 @@ public final class YouzengModulePrefs {
         String out = YouzengConfig.DEFAULT_MOCK_DEVICE_DID;
         String source = "default";
         try {
-            String viaXsp = readDidFromXSharedPreferences();
             String viaProvider = readDidViaContentProvider(context);
-            String chosen = firstNonEmpty(viaXsp, viaProvider);
-            if (chosen != null) {
-                out = chosen;
-                source = chosen.equals(viaXsp) ? "xsharedprefs" : "provider";
-                memoryCachedDid = chosen;
-                persistMirrorDid(chosen, context);
+            if (viaProvider != null) {
+                out = viaProvider;
+                source = "provider";
+                memoryCachedDid = viaProvider;
+                persistMirrorDid(viaProvider, context);
             } else {
-                String fromMirror = readMirrorDid(context);
-                if (fromMirror != null) {
-                    out = fromMirror;
-                    source = "target_mirror";
-                    memoryCachedDid = fromMirror;
-                } else if (memoryCachedDid != null) {
-                    String cached = memoryCachedDid.trim();
-                    if (!cached.isEmpty()) {
-                        out = cached;
-                        source = "memory_cache";
+                String viaXsp = readDidFromXSharedPreferences();
+                if (viaXsp != null) {
+                    out = viaXsp;
+                    source = "xsharedprefs";
+                    memoryCachedDid = viaXsp;
+                    persistMirrorDid(viaXsp, context);
+                } else {
+                    String fromMirror = readMirrorDid(context);
+                    String cached = memoryCachedDid != null ? memoryCachedDid.trim() : null;
+                    String chosen = YouzengModulePrefsStore.preferConfiguredDid(fromMirror, cached);
+                    if (chosen != null) {
+                        out = chosen;
+                        source = chosen.equals(fromMirror) ? "target_mirror" : "memory_cache";
+                        memoryCachedDid = chosen;
+                        persistMirrorDid(chosen, context);
                     }
                 }
             }
         } catch (Throwable t) {
             XposedBridge.log("[youzeng] YouzengModulePrefs.getMockDeviceDid failed: " + t);
             String fromMirror = readMirrorDid(context);
-            if (fromMirror != null) {
-                out = fromMirror;
-                source = "target_mirror_after_error";
-                memoryCachedDid = fromMirror;
-            } else if (memoryCachedDid != null) {
-                String cached = memoryCachedDid.trim();
-                if (!cached.isEmpty()) {
-                    out = cached;
-                    source = "memory_cache_after_error";
-                }
+            String cached = memoryCachedDid != null ? memoryCachedDid.trim() : null;
+            String chosen = YouzengModulePrefsStore.preferConfiguredDid(fromMirror, cached);
+            if (chosen != null) {
+                out = chosen;
+                source = chosen.equals(fromMirror) ? "target_mirror_after_error" : "memory_cache_after_error";
+                memoryCachedDid = chosen;
             }
         }
         if (!out.equals(lastLoggedDid) || !source.equals(lastLoggedSource)) {
@@ -212,40 +216,91 @@ public final class YouzengModulePrefs {
         }
     }
 
-    private static String firstNonEmpty(String a, String b) {
-        if (a != null && !a.trim().isEmpty()) {
-            return a.trim();
-        }
-        if (b != null && !b.trim().isEmpty()) {
-            return b.trim();
-        }
-        return null;
-    }
-
     private static String readDidFromXSharedPreferences() {
+        String[] chosen = new String[] {null};
+        long[] newest = new long[] {Long.MIN_VALUE};
+        XSharedPreferences primary = null;
         try {
-            XSharedPreferences p = createPrefs();
-            if (p == null) {
-                logXspDiag("createPrefs returned null", null);
-                return null;
+            primary = newPackagePrefs();
+            invokeMakeWorldReadable(primary);
+            primary.reload();
+            File primaryFile = extractPrefsFile(primary);
+            long primaryMs = primaryFile != null && primaryFile.isFile() ? primaryFile.lastModified() : 0L;
+            takeNewerDid(chosen, newest, readPrefsValue(primary), primaryMs);
+            if (primaryFile != null && primaryFile.isFile()) {
+                takeNewerDid(
+                        chosen,
+                        newest,
+                        YouzengModulePrefsStore.readDidFromPrefsXml(primaryFile),
+                        primaryFile.lastModified());
             }
-            invokeMakeWorldReadable(p);
-            p.reload();
-            String v = p.getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null);
-            if (v == null) {
-                logXspDiag("key missing after reload", p);
-                return null;
-            }
-            String t = v.trim();
-            if (t.isEmpty()) {
-                logXspDiag("key empty after reload", p);
-                return null;
-            }
-            return t;
         } catch (Throwable t) {
             logXspDiag("exception: " + t, null);
-            return null;
         }
+        for (File file : candidatePrefsFiles()) {
+            if (file == null || !file.isFile()) {
+                continue;
+            }
+            takeNewerDid(
+                    chosen,
+                    newest,
+                    YouzengModulePrefsStore.readDidFromPrefsXml(file),
+                    file.lastModified());
+        }
+        if (chosen[0] == null) {
+            logXspDiag("key missing after reload", primary);
+        }
+        return chosen[0];
+    }
+
+    /** 修改时间更新的配置覆盖旧值。1001 是合法设备号，不能因为等于默认值被丢掉。 */
+    private static void takeNewerDid(String[] chosen, long[] newest, String candidate, long candidateMs) {
+        if (candidate == null) {
+            return;
+        }
+        String trimmed = candidate.trim();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+        if (chosen[0] == null || candidateMs >= newest[0]) {
+            chosen[0] = trimmed;
+            newest[0] = candidateMs;
+        }
+    }
+
+    private static XSharedPreferences newPackagePrefs() throws Throwable {
+        Constructor<XSharedPreferences> c = XSharedPreferences.class.getConstructor(String.class, String.class);
+        return c.newInstance(MODULE_PACKAGE, YouzengConfig.MODULE_PREFS_NAME);
+    }
+
+    private static List<File> candidatePrefsFiles() {
+        final String name = YouzengConfig.MODULE_PREFS_NAME;
+        final int perUserRange = 100000;
+        int userId = Process.myUid() / perUserRange;
+        List<File> files = new ArrayList<>();
+        String[] fixed = new String[]{
+                "/data/misc/lspd/prefs/" + userId + "/" + MODULE_PACKAGE + "/" + name + ".xml",
+                "/data/misc/lspd/prefs/0/" + MODULE_PACKAGE + "/" + name + ".xml",
+                "/data/misc/" + userId + "/prefs/" + MODULE_PACKAGE + "/" + name + ".xml",
+                "/data/user/" + userId + "/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml",
+                "/data/user_de/" + userId + "/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml",
+                "/data/user/0/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml",
+                "/data/user_de/0/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml",
+                "/data/data/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml",
+        };
+        for (String path : fixed) {
+            files.add(new File(path));
+        }
+        try {
+            File[] miscKids = new File("/data/misc").listFiles();
+            if (miscKids != null) {
+                for (File kid : miscKids) {
+                    files.add(new File(kid, "prefs/" + MODULE_PACKAGE + "/" + name + ".xml"));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return files;
     }
 
     private static void logXspDiag(String reason, XSharedPreferences prefs) {
@@ -387,8 +442,9 @@ public final class YouzengModulePrefs {
     }
 
     private static String readDidViaContentProvider(Context context) {
-        Context ctx = context != null ? context : currentApplicationContext();
+        Context ctx = resolverContext(context);
         if (ctx == null) {
+            logProviderDiag("no context");
             return null;
         }
         Uri uri = Uri.parse(CONFIG_URI);
@@ -409,6 +465,42 @@ public final class YouzengModulePrefs {
                         }
                     }
                 }
+                logProviderDiag("empty value");
+                return null;
+            }
+            logProviderDiag("empty cursor");
+        } catch (Throwable t) {
+            logProviderDiag(String.valueOf(t));
+        }
+        return null;
+    }
+
+    private static void logProviderDiag(String reason) {
+        if (providerDiagLogged) {
+            return;
+        }
+        providerDiagLogged = true;
+        XposedBridge.log("[youzeng] config provider miss: " + reason);
+    }
+
+    /** Application 还没 attach 时，用当前进程里已有的 Context 去查模块 Provider。 */
+    private static Context resolverContext(Context preferred) {
+        if (preferred != null) {
+            return preferred;
+        }
+        Context app = currentApplicationContext();
+        if (app != null) {
+            return app;
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread == null) {
+                return null;
+            }
+            Object sys = at.getMethod("getSystemContext").invoke(thread);
+            if (sys instanceof Context) {
+                return (Context) sys;
             }
         } catch (Throwable ignored) {
         }
@@ -416,54 +508,66 @@ public final class YouzengModulePrefs {
     }
 
     private static XSharedPreferences createPrefs() throws Throwable {
-        final String name = YouzengConfig.MODULE_PREFS_NAME;
-        final int perUserRange = 100000;
-        int userId = Process.myUid() / perUserRange;
-
+        XSharedPreferences fallback = null;
+        XSharedPreferences nonDefault = null;
         try {
-            Constructor<XSharedPreferences> c = XSharedPreferences.class.getConstructor(String.class, String.class);
-            XSharedPreferences p = c.newInstance(MODULE_PACKAGE, name);
-            invokeMakeWorldReadable(p);
-            p.reload();
-            String v = p.getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null);
-            if (v != null && !v.trim().isEmpty()) {
-                return p;
+            XSharedPreferences primary = newPackagePrefs();
+            String value = readPrefsValue(primary);
+            if (value != null) {
+                if (!YouzengConfig.DEFAULT_MOCK_DEVICE_DID.equals(value)) {
+                    return primary;
+                }
+                fallback = primary;
             }
         } catch (Throwable ignored) {
         }
-
-        File[] candidates = new File[]{
-                new File("/data/misc/lspd/prefs/" + userId + "/" + MODULE_PACKAGE + "/" + name + ".xml"),
-                new File("/data/misc/lspd/prefs/0/" + MODULE_PACKAGE + "/" + name + ".xml"),
-                new File("/data/misc/" + userId + "/prefs/" + MODULE_PACKAGE + "/" + name + ".xml"),
-                new File("/data/user/" + userId + "/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml"),
-                new File("/data/user_de/" + userId + "/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml"),
-                new File("/data/user/0/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml"),
-                new File("/data/user_de/0/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml"),
-                new File("/data/data/" + MODULE_PACKAGE + "/shared_prefs/" + name + ".xml"),
-        };
         Throwable last = null;
-        for (File f : candidates) {
+        for (File file : candidatePrefsFiles()) {
             try {
-                XSharedPreferences p = new XSharedPreferences(f);
-                invokeMakeWorldReadable(p);
-                p.reload();
-                String v = p.getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null);
-                if (v != null && !v.trim().isEmpty()) {
-                    return p;
+                String xmlDid = YouzengModulePrefsStore.readDidFromPrefsXml(file);
+                XSharedPreferences prefs = new XSharedPreferences(file);
+                String value = YouzengModulePrefsStore.preferConfiguredDid(xmlDid, readPrefsValue(prefs));
+                if (value == null) {
+                    continue;
+                }
+                if (!YouzengConfig.DEFAULT_MOCK_DEVICE_DID.equals(value)) {
+                    nonDefault = prefs;
+                    break;
+                }
+                if (fallback == null) {
+                    fallback = prefs;
                 }
             } catch (Throwable t) {
                 last = t;
             }
         }
+        if (nonDefault != null) {
+            return nonDefault;
+        }
+        if (fallback != null) {
+            return fallback;
+        }
         try {
-            Constructor<XSharedPreferences> c = XSharedPreferences.class.getConstructor(String.class, String.class);
-            return c.newInstance(MODULE_PACKAGE, name);
+            return newPackagePrefs();
         } catch (Throwable t) {
             if (last != null) {
                 throw last;
             }
             throw t;
         }
+    }
+
+    private static String readPrefsValue(XSharedPreferences prefs) {
+        if (prefs == null) {
+            return null;
+        }
+        invokeMakeWorldReadable(prefs);
+        prefs.reload();
+        String value = prefs.getString(YouzengConfig.PREF_KEY_MOCK_DEVICE_DID, null);
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 }

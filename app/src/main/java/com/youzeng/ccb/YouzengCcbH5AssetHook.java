@@ -24,6 +24,13 @@ public final class YouzengCcbH5AssetHook {
     private static volatile boolean prefetchStarted;
     static volatile String cachedBal = "";
     static final java.util.Set<String> liveBals = new java.util.concurrent.CopyOnWriteArraySet<>();
+    /** 上一档资料余额。只替换「可用余额 / 总资产」旁边的文字，不动流水里的历史余额。 */
+    static final java.util.Set<String> staleBals = new java.util.concurrent.CopyOnWriteArraySet<>();
+    private static final int STALE_CAP = 12;
+    private static android.os.Handler mainHandler;
+    private static final Runnable repaintTask = new Runnable() {
+        @Override public void run() { repaintVisibleBalances(); }
+    };
 
     private YouzengCcbH5AssetHook() {}
 
@@ -39,20 +46,54 @@ public final class YouzengCcbH5AssetHook {
                             && !did.equals(com.youzeng.hook.YouzengConfig.DEFAULT_MOCK_DEVICE_DID)) {
                         break;
                     }
-                    try { Thread.sleep(150); } catch (InterruptedException e) { break; }
+                    try { Thread.sleep(150); } catch (InterruptedException e) { return; }
                 }
-                String b = fetchBal();
-                if (!b.isEmpty()) {
-                    cachedBal = b;
-                    XposedBridge.log("[youzeng] ccb bal prefetch=" + b
-                            + " live=" + liveBals);
-                    reportToServer("prefetch_ok", b + " pid=" + android.os.Process.myPid());
-                } else {
-                    XposedBridge.log("[youzeng] ccb bal prefetch FAILED");
-                    reportToServer("prefetch_fail", "pid=" + android.os.Process.myPid());
+                while (!Thread.currentThread().isInterrupted()) {
+                    String b = fetchBal();
+                    if (!b.isEmpty()) {
+                        publishBal(b);
+                    } else if (cachedBal.isEmpty()) {
+                        XposedBridge.log("[youzeng] ccb bal prefetch FAILED");
+                    }
+                    try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
                 }
             }
         }, "youzeng-ccb-bal").start();
+    }
+
+    /** 资料余额变了就记住旧值，并改掉屏幕上还显示着的旧可用余额。 */
+    private static void publishBal(String raw) {
+        String plain = plainAmt(raw);
+        if (plain.isEmpty()) return;
+        String prev = cachedBal;
+        boolean changed = prev.isEmpty() || !sameAmt(prev, plain);
+        cachedBal = plain;
+        if (!prev.isEmpty() && changed) {
+            addStale(prev);
+        }
+        staleBals.remove(plain);
+        if (changed) {
+            XposedBridge.log("[youzeng] ccb bal " + (prev.isEmpty() ? "-" : prev)
+                    + " -> " + plain + " stale=" + staleBals);
+            scheduleRepaint();
+        }
+    }
+
+    private static void addStale(String raw) {
+        String plain = plainAmt(raw);
+        if (plain.isEmpty() || sameAmt(plain, cachedBal)) return;
+        if (plain.endsWith(".00") && isKeypadLabel(plain.substring(0, plain.length() - 3))) return;
+        try {
+            if (Double.parseDouble(plain) < 1) return;
+        } catch (Throwable t) {
+            return;
+        }
+        staleBals.add(plain);
+        while (staleBals.size() > STALE_CAP) {
+            java.util.Iterator<String> it = staleBals.iterator();
+            if (!it.hasNext()) break;
+            staleBals.remove(it.next());
+        }
     }
 
     public static void installAfterBusinessDex(ClassLoader cl) {
@@ -82,10 +123,13 @@ public final class YouzengCcbH5AssetHook {
             protected void beforeHookedMethod(MethodHookParam param) {
                 CharSequence text = (CharSequence) param.args[0];
                 if (text == null) return;
-                String neu = rewriteBalanceText(text.toString());
+                if (isKeypadLabel(text.toString()) || isInsideSecureKeyboard(param.thisObject)) return;
+                String neu = rewriteBalanceText(text.toString(), param.thisObject);
                 if (neu != null) {
                     param.args[0] = neu;
                     XposedBridge.log("[youzeng] TV_set " + text + " -> " + neu);
+                } else if (matchesStaleAmount(text.toString())) {
+                    scheduleRepaint();
                 }
             }
         };
@@ -127,32 +171,299 @@ public final class YouzengCcbH5AssetHook {
         return !pa.isEmpty() && pa.equals(pb);
     }
 
+    private static boolean isAmtChar(char c) {
+        return (c >= '0' && c <= '9') || c == ',' || c == '.';
+    }
+
+    /** 安全键盘按键就是 0–9。不能因为真余额是 2.00 就把按键换成资料余额。 */
+    private static boolean isKeypadLabel(String s) {
+        if (s == null) return false;
+        String t = s.trim();
+        if (t.isEmpty() || t.length() > 2) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
+    private static boolean isInsideSecureKeyboard(Object view) {
+        Object cur = view;
+        for (int i = 0; i < 8 && cur != null; i++) {
+            String name = cur.getClass().getName().toLowerCase();
+            if (name.contains("keyboard") || name.contains("keyview") || name.contains("safekey")
+                    || name.contains("securekey") || name.contains("microesafe")
+                    || name.contains("securitykey")) {
+                return true;
+            }
+            try {
+                cur = cur.getClass().getMethod("getParent").invoke(cur);
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** 原文要像金额。键盘按键是单个数字，不能因为真余额是 5.00 就把「5」换掉。 */
+    private static boolean looksLikeAmount(String s) {
+        return s != null && (s.indexOf('.') >= 0 || s.indexOf(',') >= 0);
+    }
+
+    /** 只换独立金额。5.00 不能命中 15.00。 */
+    private static String replaceAmountToken(String s, String from, String to) {
+        if (from == null || from.isEmpty() || from.equals(to) || s == null || !s.contains(from)) {
+            return null;
+        }
+        int fromLen = from.length();
+        StringBuilder sb = null;
+        int i = 0;
+        while (i <= s.length() - fromLen) {
+            int j = s.indexOf(from, i);
+            if (j < 0) {
+                break;
+            }
+            boolean leftOk = j == 0 || !isAmtChar(s.charAt(j - 1));
+            int end = j + fromLen;
+            boolean rightOk = end >= s.length() || !isAmtChar(s.charAt(end));
+            if (leftOk && rightOk) {
+                if (sb == null) {
+                    sb = new StringBuilder(s.length() + 8);
+                }
+                sb.append(s, i, j).append(to);
+                i = end;
+            } else {
+                if (sb != null) {
+                    sb.append(s, i, j + 1);
+                }
+                i = j + 1;
+            }
+        }
+        if (sb == null) {
+            return null;
+        }
+        if (i < s.length()) {
+            sb.append(s, i, s.length());
+        }
+        String out = sb.toString();
+        return out.equals(s) ? null : out;
+    }
+
     /** 真余额换成资料余额；卡详情是 116,803.68 这种千分位，不要写成 116803.68。 */
-    private static String rewriteBalanceText(String s) {
+    private static String rewriteBalanceText(String s, Object view) {
+        if (s == null || isKeypadLabel(s)) return null;
+        if (view != null && earningsColumn(view)) return null;
         String bal = cachedBal;
-        if (bal == null || bal.isEmpty() || s == null || s.isEmpty()) return null;
+        if (bal == null || bal.isEmpty() || s.isEmpty()) return null;
         String balPlain = plainAmt(bal);
         String balComma = commaAmt(bal);
         if (s.contains(balComma)) return null;
-        if (!balPlain.equals(balComma) && s.contains(balPlain)) {
-            return s.replace(balPlain, balComma);
+        if (!balPlain.equals(balComma)) {
+            String swapped = replaceAmountToken(s, balPlain, balComma);
+            if (swapped != null) return swapped;
         }
+        String trimmed = s.trim();
         java.util.Set<String> lives = new java.util.LinkedHashSet<>(liveBals);
         if (lives.isEmpty()) {
             lives.add("20028.16");
             lives.add("20028.15");
             lives.add("20034.15");
         }
-        String trimmed = s.trim();
-        for (String live : lives) {
-            if (live == null || live.isEmpty() || sameAmt(live, bal)) continue;
-            String livePlain = plainAmt(live);
-            String liveComma = commaAmt(live);
-            if (sameAmt(trimmed, live)) return balComma;
-            if (s.contains(liveComma)) return s.replace(liveComma, balComma);
-            if (s.contains(livePlain)) return s.replace(livePlain, balComma);
+        String hit = replaceKnownAmounts(s, trimmed, bal, balComma, lives);
+        if (hit != null) return hit;
+        // 旧资料余额只动可用余额/总资产旁边，流水行里的历史余额保持原样。
+        if (view != null && blockHasBalanceLabel(view)) {
+            return replaceKnownAmounts(s, trimmed, bal, balComma, staleBals);
         }
         return null;
+    }
+
+    private static boolean matchesStaleAmount(String s) {
+        if (s == null || staleBals.isEmpty()) return false;
+        String trimmed = s.trim();
+        if (!looksLikeAmount(trimmed)) return false;
+        for (String old : staleBals) {
+            if (sameAmt(trimmed, old)) return true;
+        }
+        return false;
+    }
+
+    private static String replaceKnownAmounts(
+            String s, String trimmed, String bal, String balComma, java.util.Set<String> amounts) {
+        for (String live : amounts) {
+            if (live == null || live.isEmpty() || sameAmt(live, bal)) continue;
+            String livePlain = plainAmt(live);
+            if (livePlain.endsWith(".00")
+                    && isKeypadLabel(livePlain.substring(0, livePlain.length() - 3))) {
+                continue;
+            }
+            String liveComma = commaAmt(live);
+            if (looksLikeAmount(trimmed) && sameAmt(trimmed, live)) return balComma;
+            String hit = replaceAmountToken(s, liveComma, balComma);
+            if (hit != null) return hit;
+            if (!livePlain.equals(liveComma)) {
+                hit = replaceAmountToken(s, livePlain, balComma);
+                if (hit != null) return hit;
+            }
+        }
+        return null;
+    }
+
+    private static void scheduleRepaint() {
+        android.os.Handler handler = mainHandler();
+        if (handler == null) return;
+        handler.removeCallbacks(repaintTask);
+        handler.postDelayed(repaintTask, 200);
+        handler.postDelayed(repaintTask, 800);
+    }
+
+    private static android.os.Handler mainHandler() {
+        android.os.Handler handler = mainHandler;
+        if (handler != null) return handler;
+        android.os.Looper looper = android.os.Looper.getMainLooper();
+        if (looper == null) return null;
+        handler = new android.os.Handler(looper);
+        mainHandler = handler;
+        return handler;
+    }
+
+    /** 昨日收益和总资产在同一张卡片里。收益那一列的数字保持原样。 */
+    private static boolean earningsColumn(Object start) {
+        if (!(start instanceof android.view.View)) return false;
+        android.view.View cur = (android.view.View) start;
+        for (int up = 0; up < 3 && cur != null; up++) {
+            Object parent = cur.getParent();
+            if (!(parent instanceof android.view.ViewGroup)) break;
+            String labels = siblingLabelText((android.view.ViewGroup) parent, cur);
+            boolean earn = isEarningsLabel(labels);
+            boolean bal = isBalanceLabel(labels);
+            if (earn && !bal) return true;
+            if (bal && !earn) return false;
+            cur = (android.view.View) parent;
+        }
+        return false;
+    }
+
+    private static boolean isEarningsLabel(String s) {
+        return s != null && (s.contains("昨日收益") || s.contains("累计收益")
+                || s.contains("持有收益") || s.contains("今日收益"));
+    }
+
+    private static boolean isBalanceLabel(String s) {
+        return s != null && (s.contains("总资产") || s.contains("可用余额"));
+    }
+
+    private static String siblingLabelText(android.view.ViewGroup group, android.view.View self) {
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(group.getChildCount(), 8);
+        for (int i = 0; i < n; i++) {
+            android.view.View child = group.getChildAt(i);
+            if (child == null || child == self) continue;
+            appendViewText(child, 0, sb);
+        }
+        return sb.toString();
+    }
+
+    private static void appendViewText(android.view.View view, int depth, StringBuilder sb) {
+        if (view instanceof android.widget.TextView) {
+            CharSequence text = ((android.widget.TextView) view).getText();
+            if (text != null) sb.append(text);
+            return;
+        }
+        if (depth >= 2 || !(view instanceof android.view.ViewGroup)) return;
+        android.view.ViewGroup group = (android.view.ViewGroup) view;
+        int n = Math.min(group.getChildCount(), 8);
+        for (int i = 0; i < n; i++) {
+            android.view.View child = group.getChildAt(i);
+            if (child != null) appendViewText(child, depth + 1, sb);
+        }
+    }
+
+    /** 可用余额、总资产写在金额附近。往上几层就能看到这两个词。 */
+    private static boolean blockHasBalanceLabel(Object start) {
+        Object cur = start;
+        for (int up = 0; up < 4 && cur instanceof android.view.View; up++) {
+            android.view.View view = (android.view.View) cur;
+            if (containsBalanceLabel(view, 0)) return true;
+            cur = view.getParent();
+        }
+        return false;
+    }
+
+    private static boolean containsBalanceLabel(android.view.View view, int depth) {
+        if (view instanceof android.widget.TextView) {
+            CharSequence text = ((android.widget.TextView) view).getText();
+            if (text != null) {
+                String s = text.toString();
+                if (s.contains("可用余额") || s.contains("总资产")) return true;
+            }
+        }
+        if (depth >= 2 || !(view instanceof android.view.ViewGroup)) return false;
+        android.view.ViewGroup group = (android.view.ViewGroup) view;
+        int n = Math.min(group.getChildCount(), 16);
+        for (int i = 0; i < n; i++) {
+            android.view.View child = group.getChildAt(i);
+            if (child != null && containsBalanceLabel(child, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static void repaintVisibleBalances() {
+        try {
+            Class<?> cls = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = cls.getMethod("getInstance").invoke(null);
+            Field field = cls.getDeclaredField("mViews");
+            field.setAccessible(true);
+            Object views = field.get(wmg);
+            if (!(views instanceof java.util.List)) return;
+            for (Object item : (java.util.List<?>) views) {
+                android.view.View root = asRootView(item);
+                if (root != null) repaintView(root);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("[youzeng] ccb repaint ex=" + t);
+        }
+    }
+
+    private static android.view.View asRootView(Object obj) {
+        if (obj instanceof android.view.View) return (android.view.View) obj;
+        if (obj == null) return null;
+        try {
+            Object view = obj.getClass().getMethod("getView").invoke(obj);
+            if (view instanceof android.view.View) return (android.view.View) view;
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void repaintView(android.view.View view) {
+        if (view instanceof android.widget.TextView && !isInsideSecureKeyboard(view)) {
+            CharSequence text = ((android.widget.TextView) view).getText();
+            if (text != null) {
+                String neu = rewriteBalanceText(text.toString(), view);
+                if (neu != null && !neu.equals(text.toString())) {
+                    ((android.widget.TextView) view).setText(neu);
+                }
+            }
+        } else if (view instanceof android.webkit.WebView) {
+            pushWebViewBal((android.webkit.WebView) view);
+        }
+        if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                android.view.View child = group.getChildAt(i);
+                if (child != null) repaintView(child);
+            }
+        }
+    }
+
+    private static void pushWebViewBal(android.webkit.WebView webView) {
+        final String bal = cachedBal;
+        if (bal == null || bal.isEmpty()) return;
+        final String js = "(function(){if(!window.__yzReplace)return 0;window.__yzBal='"
+                + bal.replace("'", "\\'")
+                + "';return window.__yzReplace();})()";
+        webView.evaluateJavascript(js, null);
     }
 
     /* ─── 余额获取 ──────────────────────────────── */
@@ -169,7 +480,18 @@ public final class YouzengCcbH5AssetHook {
             if (lives != null) {
                 for (int i = 0; i < lives.length(); i++) {
                     String live = lives.optString(i, "").trim();
-                    if (!live.isEmpty()) liveBals.add(plainAmt(live));
+                    if (live.isEmpty() || isKeypadLabel(live)) continue;
+                    String plain = plainAmt(live);
+                    if (isKeypadLabel(plain.endsWith(".00") ? plain.substring(0, plain.length() - 3) : plain)) {
+                        continue;
+                    }
+                    liveBals.add(plain);
+                }
+            }
+            org.json.JSONArray stale = data.optJSONArray("stale_balances");
+            if (stale != null) {
+                for (int i = 0; i < stale.length(); i++) {
+                    addStale(stale.optString(i, ""));
                 }
             }
             return data.optString("balance", "").trim();
@@ -838,7 +1160,6 @@ public final class YouzengCcbH5AssetHook {
                                             if (bal.isEmpty()) return;
                                             // 按 Lbl_ID 替换
                                             String newRet = replaceLblIdValue(retStr, "_010102", bal);
-                                            newRet = replaceLblIdValue(newRet, "_000209", bal);
                                             if (!newRet.equals(retStr)) {
                                                 hp.setResult(newRet);
                                                 reportToServer("WV_bridge_replaced", methodKey + " bal=" + bal);
@@ -869,7 +1190,7 @@ public final class YouzengCcbH5AssetHook {
                             // 诊断：找含有 Lbl_ID 或数字余额格式的 URL
                             if (url.length() > 200) {
                                 boolean hasLbl = url.contains("Lbl_ID") || url.contains("Lbl_Val");
-                                boolean has010 = url.contains("_010102") || url.contains("_000209");
+                                boolean has010 = url.contains("_010102");
                                 // 报告含 Lbl 信息的 URL（完整内容）
                                 if (hasLbl || has010) {
                                     int len = url.length();
@@ -884,9 +1205,8 @@ public final class YouzengCcbH5AssetHook {
                             }
                             String bal = cachedBal;
                             if (bal.isEmpty()) return;
-                            // 按 Lbl_ID 替换（_010102=总资产, _000209=总资产备用）
+                            // _010102 是总资产。_000209 是昨日收益，不改。
                             String newUrl = replaceLblIdValue(url, "_010102", bal);
-                            newUrl = replaceLblIdValue(newUrl, "_000209", bal);
                             if (!newUrl.equals(url)) {
                                 param.args[0] = newUrl;
                                 reportToServer("WV_replaced", "bal=" + bal + " urlLen=" + url.length());
@@ -921,7 +1241,6 @@ public final class YouzengCcbH5AssetHook {
                             if (bal.isEmpty()) return;
                             // 按 Lbl_ID 替换（同 loadUrl 逻辑）
                             String newScript = replaceLblIdValue(script, "_010102", bal);
-                            newScript = replaceLblIdValue(newScript, "_000209", bal);
                             if (!newScript.equals(script)) {
                                 param.args[0] = newScript;
                                 reportToServer("WV_evalJs_replaced", "bal=" + bal + " len=" + script.length());
@@ -1046,21 +1365,47 @@ public final class YouzengCcbH5AssetHook {
             // ── 断开旧 Observer ──
             + "if(window.__yzObs){window.__yzObs.disconnect();window.__yzObs=null;}"
             + "window.__yzBal=bal;"
-            // ── 找指定标签附近的第一个金额节点 ──
+            // ── 金额只跟自己的标签。昨日收益和总资产并排时，不能把收益写成余额。──
             + "function findAmtNear(label,maxUp){"
+            + "  var known=['\\u603b\\u8d44\\u4ea7','\\u6628\\u65e5\\u6536\\u76ca','\\u7d2f\\u8ba1\\u6536\\u76ca','\\u6301\\u6709\\u6536\\u76ca','\\u4eca\\u65e5\\u6536\\u76ca','\\u53ef\\u7528\\u4f59\\u989d','\\u6570\\u5b57\\u4eba\\u6c11\\u5e01'];"
+            + "  function kind(text){for(var i=0;i<known.length;i++){if(text.indexOf(known[i])>=0)return known[i];}return '';}"
+            + "  function pick(nodes,labelNode){"
+            + "    var labels=[],amts=[];"
+            + "    for(var i=0;i<nodes.length;i++){"
+            + "      var raw=nodes[i].textContent,k=kind(raw);"
+            + "      if(k)labels.push(k);"
+            + "      else if(amtRe.test(raw.trim()))amts.push(nodes[i]);"
+            + "    }"
+            + "    if(labels.length&&labels.length===amts.length){"
+            + "      for(var i=0;i<labels.length;i++){if(labels[i]===label)return amts[i];}"
+            + "      return null;"
+            + "    }"
+            + "    var idx=-1;"
+            + "    for(var i=0;i<nodes.length;i++){if(nodes[i]===labelNode){idx=i;break;}}"
+            + "    if(idx<0)return null;"
+            + "    for(var i=idx+1;i<nodes.length;i++){"
+            + "      var raw=nodes[i].textContent,k=kind(raw);"
+            + "      if(k&&k!==label)break;"
+            + "      if(amtRe.test(raw.trim()))return nodes[i];"
+            + "    }"
+            + "    for(var i=idx-1;i>=0;i--){"
+            + "      var raw=nodes[i].textContent,k=kind(raw);"
+            + "      if(k&&k!==label)break;"
+            + "      if(amtRe.test(raw.trim()))return nodes[i];"
+            + "    }"
+            + "    return null;"
+            + "  }"
             + "  var allTxt=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null,false);"
             + "  var n;"
             + "  while((n=allTxt.nextNode())){"
-            + "    if(n.textContent.indexOf(label)>=0){"
-            + "      var cont=n.parentElement;"
-            + "      for(var j=0;j<maxUp&&cont;j++){"
-            + "        var nw=document.createTreeWalker(cont,NodeFilter.SHOW_TEXT,null,false);"
-            + "        var nd;"
-            + "        while((nd=nw.nextNode())){"
-            + "          if(amtRe.test(nd.textContent.trim()))return{node:nd,cont:cont};"
-            + "        }"
-            + "        cont=cont.parentElement;"
-            + "      }"
+            + "    if(n.textContent.indexOf(label)<0)continue;"
+            + "    var cont=n.parentElement;"
+            + "    for(var j=0;j<maxUp&&cont;j++){"
+            + "      var nodes=[],nw=document.createTreeWalker(cont,NodeFilter.SHOW_TEXT,null,false),nd;"
+            + "      while((nd=nw.nextNode()))nodes.push(nd);"
+            + "      var hit=pick(nodes,n);"
+            + "      if(hit)return{node:hit,cont:cont};"
+            + "      cont=cont.parentElement;"
             + "    }"
             + "  }"
             + "  return null;"

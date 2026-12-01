@@ -1,6 +1,11 @@
 package com.youzeng.module;
 
+import com.youzeng.abc.AbcAppModule;
+import com.youzeng.boc.BocAppModule;
 import com.youzeng.ccb.CcbAppModule;
+import com.youzeng.cgb.CgbAppModule;
+import com.youzeng.cmb.CmbAppModule;
+import com.youzeng.icbc.IcbcAppModule;
 import com.youzeng.psbc.PsbcAppModule;
 
 /**
@@ -11,6 +16,11 @@ public final class AppModuleRegistry {
     private static final AppModule[] MODULES = {
             new PsbcAppModule(),
             new CcbAppModule(),
+            new IcbcAppModule(),
+            new BocAppModule(),
+            new CmbAppModule(),
+            new AbcAppModule(),
+            new CgbAppModule(),
     };
 
     private AppModuleRegistry() {

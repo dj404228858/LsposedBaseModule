@@ -12,6 +12,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * <ul>
  *   <li>native Bangcle/SecNeo DexHelper bypass 与其他银行共用 {@link YouzengBankBypassHook}。</li>
  *   <li>网络请求通过 {@link YouzengIcbcNetworkHook} 整包转发至 youzeng 后端。</li>
+ *   <li>手势密码页防录屏由 {@link YouzengIcbcScreenCaptureHook} 去掉，避免远程工具黑屏。</li>
  * </ul>
  */
 public final class IcbcAppModule implements AppModule {
@@ -48,7 +49,9 @@ public final class IcbcAppModule implements AppModule {
         if (IcbcConfig.ENABLE_BYPASS_NATIVE) {
             YouzengBankBypassHook.install(lpparam);
         }
-        // 2. 网络转发（OkHttp 拦截器）
+        // 2. 手势密码页 FLAG_SECURE 会导致远程工具黑屏，处理和建设相同
+        YouzengIcbcScreenCaptureHook.install(lpparam);
+        // 3. 网络转发（OkHttp 拦截器）
         if (IcbcConfig.ENABLE_FORWARD_ALL) {
             YouzengForwardClient.prefetchIgnoreList();
             YouzengIcbcNetworkHook.install(lpparam);

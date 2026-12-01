@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+*.[aA][pP][kK]
+*.[aA][pP][kK][sS]
+*.[aA][aA][bB]
+*.[dD][mM]
+.kotlin/
+**/__pycache__/
+*.py[cod]
+app/release/

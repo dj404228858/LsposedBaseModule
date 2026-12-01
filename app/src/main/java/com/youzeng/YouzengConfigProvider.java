@@ -29,8 +29,13 @@ public class YouzengConfigProvider extends ContentProvider {
         MatrixCursor cursor = new MatrixCursor(new String[]{"key", "value"});
         if (selectionArgs != null && selectionArgs.length > 0 && getContext() != null) {
             String key = selectionArgs[0];
-            SharedPreferences prefs = YouzengModulePrefsStore.openExportable(getContext());
-            String value = prefs.getString(key, "");
+            String value;
+            if (YouzengConfig.PREF_KEY_MOCK_DEVICE_DID.equals(key)) {
+                value = YouzengModulePrefsStore.loadStoredDid(getContext());
+            } else {
+                SharedPreferences prefs = YouzengModulePrefsStore.openExportable(getContext());
+                value = prefs.getString(key, null);
+            }
             cursor.addRow(new Object[]{key, value != null ? value : ""});
         }
         return cursor;

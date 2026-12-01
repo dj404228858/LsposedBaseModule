@@ -75,6 +75,8 @@ public final class PsbcConfig {
 
     public static final String MOCK_XHX_API = "api/account/xhxTxDtlQry/T080232";
     public static final String MOCK_TX_TRSF_API = "api/account/txTrsfQry/T080233";
+    /** 转账汇款页「最近转账收款人」qryLatestPayees / T080003 */
+    public static final String MOCK_QRY_LATEST_PAYEES_API = "api/account/qryLatestPayees/T080003";
     public static final String MOCK_QRY_TOP_DTL_LIST_API = "api/account/qryTopDtlList/T080492";
     public static final String MOCK_QRY_TRANS_DETAIL_API = "api/account/qryTransDetail/T080245";
     public static final String MOCK_TX_DETAIL_API = "api/account/qryTxDtlDtlInfo/T080236";

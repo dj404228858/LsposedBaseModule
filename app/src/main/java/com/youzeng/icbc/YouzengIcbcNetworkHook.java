@@ -142,10 +142,16 @@ public final class YouzengIcbcNetworkHook {
     // 合成/替换 OkHttp 响应体
     // ─────────────────────────────────────────────────────────────
 
-    private static Object responseBodyCreate(ClassLoader cl, String jsonStr) throws Throwable {
+    private static Object responseBodyCreate(ClassLoader cl, String jsonStr, String contentType) throws Throwable {
         Class<?> responseBodyCls = XposedHelpers.findClass("okhttp3.ResponseBody", cl);
         Class<?> mediaTypeCls = XposedHelpers.findClass("okhttp3.MediaType", cl);
-        Object mt = mediaTypeCls.getMethod("parse", String.class).invoke(null, "application/json; charset=utf-8");
+        if (contentType == null || contentType.isEmpty() || "null".equals(contentType)) {
+            contentType = "text/xml; charset=utf-8";
+        }
+        Object mt = mediaTypeCls.getMethod("parse", String.class).invoke(null, contentType);
+        if (mt == null) {
+            mt = mediaTypeCls.getMethod("parse", String.class).invoke(null, "text/xml; charset=utf-8");
+        }
         for (Method m : responseBodyCls.getDeclaredMethods()) {
             if (!"create".equals(m.getName())) {
                 continue;
@@ -166,19 +172,46 @@ public final class YouzengIcbcNetworkHook {
         throw new NoSuchMethodException("ResponseBody.create(MediaType, String)");
     }
 
+    /** 原响应的 Content-Type。工行账务正文是 XML，标成 JSON 时分析页会解析失败并继续用缓存里的真实数。 */
+    private static String responseContentType(Object response) {
+        try {
+            Object oldBody = response.getClass().getMethod("body").invoke(response);
+            if (oldBody != null) {
+                Object mt = oldBody.getClass().getMethod("contentType").invoke(oldBody);
+                if (mt != null) {
+                    String value = String.valueOf(mt);
+                    if (!value.isEmpty() && !"null".equals(value)) {
+                        return value;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "text/xml; charset=utf-8";
+    }
+
     /** 在已有 Response 上替换 body */
     private static Object rebuildResponse(ClassLoader cl, Object response, String body) throws Throwable {
-        Object newBody = responseBodyCreate(cl, body);
+        Object newBody = responseBodyCreate(cl, body, responseContentType(response));
         Method newBuilder = response.getClass().getMethod("newBuilder");
         Object builder = newBuilder.invoke(response);
-        Method bodyM = builder.getClass().getMethod("body", XposedHelpers.findClass("okhttp3.ResponseBody", cl));
+        Class<?> builderCls = builder.getClass();
+        try {
+            builderCls.getMethod("removeHeader", String.class).invoke(builder, "Content-Encoding");
+        } catch (Throwable ignored) {
+        }
+        try {
+            builderCls.getMethod("header", String.class, String.class).invoke(builder, "Cache-Control", "no-store");
+        } catch (Throwable ignored) {
+        }
+        Method bodyM = builderCls.getMethod("body", XposedHelpers.findClass("okhttp3.ResponseBody", cl));
         bodyM.invoke(builder, newBody);
-        return builder.getClass().getMethod("build").invoke(builder);
+        return builderCls.getMethod("build").invoke(builder);
     }
 
     /** 构造全新的 200 OK JSON 合成响应（短路场景，不发出实际网络请求） */
     private static Object buildSyntheticResponse(ClassLoader cl, Object request, String jsonStr) throws Throwable {
-        Object newBody = responseBodyCreate(cl, jsonStr);
+        Object newBody = responseBodyCreate(cl, jsonStr, "text/xml; charset=utf-8");
         Class<?> responseBuilderCls = XposedHelpers.findClass("okhttp3.Response$Builder", cl);
         Object b = responseBuilderCls.getConstructor().newInstance();
         responseBuilderCls.getMethod("request", XposedHelpers.findClass("okhttp3.Request", cl)).invoke(b, request);

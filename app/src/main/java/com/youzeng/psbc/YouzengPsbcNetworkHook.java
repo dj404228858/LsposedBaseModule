@@ -1509,6 +1509,9 @@ public final class YouzengPsbcNetworkHook {
                                     .append(", dlineDate=").append(q.optString("dlineDate", "(无)")).append("\n");
                         }
                     }
+                    if (YouzengPsbcHelpers.isQryLatestPayeesTargetUrl(url)) {
+                        sb.append("║ [LATEST_PAYEES] qryLatestPayees/T080003\n");
+                    }
                     if (YouzengPsbcHelpers.isTxTrsfTargetUrl(url) && !reqMsgId.isEmpty()) {
                         JSONObject tq = YouzengPsbcHelpers.parseTxTrsfQueryFromPlainRequest(reqPlainCtx.optString("plain"));
                         if (tq != null) {
