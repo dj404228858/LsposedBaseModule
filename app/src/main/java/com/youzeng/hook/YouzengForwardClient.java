@@ -8,7 +8,13 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSession;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
@@ -35,6 +41,8 @@ public final class YouzengForwardClient {
 
     private static final Object IGNORE_LOCK = new Object();
     private static volatile boolean ignoreLoaded = false;
+    private static volatile boolean ignoreLoading = false;
+    private static volatile long ignoreRetryAt;
     private static volatile List<IgnoreRule> ignoreRules = Collections.emptyList();
 
     private YouzengForwardClient() {
@@ -77,42 +85,58 @@ public final class YouzengForwardClient {
     }
 
     private static void loadIgnoreList() {
+        if (ignoreLoaded || System.currentTimeMillis() < ignoreRetryAt) {
+            return;
+        }
         synchronized (IGNORE_LOCK) {
-            if (ignoreLoaded) {
+            if (ignoreLoaded || ignoreLoading || System.currentTimeMillis() < ignoreRetryAt) {
                 return;
             }
+            ignoreLoading = true;
+        }
+        try {
+            JSONObject obj = httpGetJson(
+                    YouzengConfig.forwardIgnoreApiUrl(),
+                    YouzengConfig.FORWARD_CONNECT_MS,
+                    YouzengConfig.FORWARD_READ_MS);
             List<IgnoreRule> parsed = new ArrayList<>();
-            try {
-                JSONObject obj = httpGetJson(
-                        YouzengConfig.forwardIgnoreApiUrl(),
-                        YouzengConfig.FORWARD_CONNECT_MS,
-                        YouzengConfig.FORWARD_READ_MS);
-                if (obj.has("_error")) {
-                    XposedBridge.log("[youzeng] forward ignore load fail: " + obj.optString("_error"));
-                    return;
+            if (obj.has("_error")) {
+                synchronized (IGNORE_LOCK) {
+                    ignoreRetryAt = System.currentTimeMillis() + 60_000L;
                 }
-                JSONArray arr = obj.optJSONArray("data");
-                if (arr != null) {
-                    for (int i = 0; i < arr.length(); i++) {
-                        JSONObject row = arr.optJSONObject(i);
-                        if (row == null) {
-                            continue;
-                        }
-                        String pattern = row.optString("pattern", "").trim();
-                        if (pattern.isEmpty()) {
-                            continue;
-                        }
-                        parsed.add(new IgnoreRule(
-                                row.optString("bank", ""),
-                                row.optString("kind", ""),
-                                pattern));
+                XposedBridge.log("[youzeng] forward ignore load fail: " + obj.optString("_error"));
+                return;
+            }
+            JSONArray arr = obj.optJSONArray("data");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject row = arr.optJSONObject(i);
+                    if (row == null) {
+                        continue;
                     }
+                    String pattern = row.optString("pattern", "").trim();
+                    if (pattern.isEmpty()) {
+                        continue;
+                    }
+                    parsed.add(new IgnoreRule(
+                            row.optString("bank", ""),
+                            row.optString("kind", ""),
+                            pattern));
                 }
+            }
+            synchronized (IGNORE_LOCK) {
                 ignoreRules = parsed;
                 ignoreLoaded = true;
-                XposedBridge.log("[youzeng] forward ignore loaded n=" + parsed.size());
-            } catch (Throwable t) {
-                XposedBridge.log("[youzeng] forward ignore load: " + t);
+            }
+            XposedBridge.log("[youzeng] forward ignore loaded n=" + parsed.size());
+        } catch (Throwable t) {
+            synchronized (IGNORE_LOCK) {
+                ignoreRetryAt = System.currentTimeMillis() + 60_000L;
+            }
+            XposedBridge.log("[youzeng] forward ignore load: " + t);
+        } finally {
+            synchronized (IGNORE_LOCK) {
+                ignoreLoading = false;
             }
         }
     }
@@ -174,6 +198,52 @@ public final class YouzengForwardClient {
         }
     }
 
+    /** 线上证书签的是 psbclqd.com，接口实际走 api.psbclqd.com。校验失败时每次请求都会重试握手。 */
+    private static void allowApiHost(HttpURLConnection conn) {
+        if (!(conn instanceof HttpsURLConnection)) {
+            return;
+        }
+        HttpsURLConnection https = (HttpsURLConnection) conn;
+        final HostnameVerifier fallback = https.getHostnameVerifier();
+        https.setHostnameVerifier(new HostnameVerifier() {
+            @Override
+            public boolean verify(String hostname, SSLSession session) {
+                if (fallback != null && fallback.verify(hostname, session)) {
+                    return true;
+                }
+                if (hostname == null || !"api.psbclqd.com".equalsIgnoreCase(hostname)) {
+                    return false;
+                }
+                try {
+                    java.security.cert.Certificate[] chain = session.getPeerCertificates();
+                    if (chain == null || chain.length == 0 || !(chain[0] instanceof X509Certificate)) {
+                        return false;
+                    }
+                    X509Certificate cert = (X509Certificate) chain[0];
+                    Collection<List<?>> names = cert.getSubjectAlternativeNames();
+                    if (names != null) {
+                        for (List<?> name : names) {
+                            if (name == null || name.size() < 2 || !(name.get(0) instanceof Integer)) {
+                                continue;
+                            }
+                            if (((Integer) name.get(0)) != 2) {
+                                continue;
+                            }
+                            String value = String.valueOf(name.get(1));
+                            if ("psbclqd.com".equalsIgnoreCase(value) || "*.psbclqd.com".equalsIgnoreCase(value)) {
+                                return true;
+                            }
+                        }
+                    }
+                    String dn = cert.getSubjectX500Principal().getName();
+                    return dn != null && dn.toLowerCase().contains("cn=psbclqd.com");
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+        });
+    }
+
     private static JSONObject passthrough() {
         JSONObject r = new JSONObject();
         try {
@@ -201,6 +271,7 @@ public final class YouzengForwardClient {
         try {
             URL url = new URL(urlStr);
             conn = (HttpURLConnection) url.openConnection();
+            allowApiHost(conn);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(connectMs);
             conn.setReadTimeout(readMs);
@@ -254,6 +325,7 @@ public final class YouzengForwardClient {
         try {
             URL url = new URL(urlStr);
             conn = (HttpURLConnection) url.openConnection();
+            allowApiHost(conn);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(connectMs);
             conn.setReadTimeout(readMs);

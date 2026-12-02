@@ -14,7 +14,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.util.List;
+import java.util.zip.GZIPInputStream;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -33,9 +36,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public final class YouzengIcbcNetworkHook {
 
+    private static final String ANALYZE_OP = "clientNew_AccountAnalyzeLineOp";
+
     private static volatile boolean networkHooksInstalled = false;
     private static volatile boolean appGuardHooksInstalled = false;
     private static Object interceptorSingleton = null;
+    private static Object networkInterceptorSingleton = null;
+    /** 应用拦截器 proceed 期间，网络拦截器据此认出分析请求。同一条调用链在同一线程。 */
+    private static final ThreadLocal<String> CURRENT_OP = new ThreadLocal<>();
+    private static final ThreadLocal<String> CURRENT_URL = new ThreadLocal<>();
+    private static final ThreadLocal<String> CURRENT_REQ = new ThreadLocal<>();
 
     private YouzengIcbcNetworkHook() {
     }
@@ -59,6 +69,7 @@ public final class YouzengIcbcNetworkHook {
                     }
                     networkHooksInstalled = true;
                     installOkHttpInterceptor(cl);
+                    YouzengIcbcAnalyzeChartHook.install(cl, (Context) param.thisObject);
                 } catch (Throwable t) {
                     log("install failed: " + t);
                 }
@@ -196,12 +207,18 @@ public final class YouzengIcbcNetworkHook {
         Method newBuilder = response.getClass().getMethod("newBuilder");
         Object builder = newBuilder.invoke(response);
         Class<?> builderCls = builder.getClass();
-        try {
-            builderCls.getMethod("removeHeader", String.class).invoke(builder, "Content-Encoding");
-        } catch (Throwable ignored) {
+        for (String name : new String[]{"Content-Encoding", "Content-Length", "Transfer-Encoding"}) {
+            try {
+                builderCls.getMethod("removeHeader", String.class).invoke(builder, name);
+            } catch (Throwable ignored) {
+            }
         }
         try {
             builderCls.getMethod("header", String.class, String.class).invoke(builder, "Cache-Control", "no-store");
+        } catch (Throwable ignored) {
+        }
+        try {
+            builderCls.getMethod("header", String.class, String.class).invoke(builder, "X-Youzeng-Mock", "1");
         } catch (Throwable ignored) {
         }
         Method bodyM = builderCls.getMethod("body", XposedHelpers.findClass("okhttp3.ResponseBody", cl));
@@ -302,14 +319,35 @@ public final class YouzengIcbcNetworkHook {
             }
         }
 
-        // 正常发出请求
+        // 正常发出请求。分析接口同时走网络拦截器，这里把操作名留给它。
         Method proceed = chain.getClass().getMethod("proceed", XposedHelpers.findClass("okhttp3.Request", cl));
+        String opName = operationName(reqBody);
+        boolean analyze = ANALYZE_OP.equals(opName);
+        if (analyze) {
+            CURRENT_OP.set(opName);
+            CURRENT_URL.set(url);
+            CURRENT_REQ.set(reqBody);
+        }
         Object resp;
         try {
             resp = proceed.invoke(chain, req);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             throw cause != null ? cause : e;
+        } finally {
+            if (analyze) {
+                CURRENT_OP.remove();
+                CURRENT_URL.remove();
+                CURRENT_REQ.remove();
+            }
+        }
+
+        if ("1".equals(responseHeader(resp, "X-Youzeng-Mock"))) {
+            YouzengIcbcAnalyzeChartHook.remember(peekResponseBody(cl, resp));
+            if (IcbcConfig.ENABLE_HTTP_HOOK_LOG_CONSOLE) {
+                log("[HTTP] url=…" + tail(url, 80) + " analyze already replaced");
+            }
+            return resp;
         }
 
         // 读响应体（peek 不消耗流）
@@ -325,6 +363,7 @@ public final class YouzengIcbcNetworkHook {
                     String mockBody = fw.optString("body", "");
                     if (!mockBody.isEmpty()) {
                         resp = rebuildResponse(cl, resp, mockBody);
+                        YouzengIcbcAnalyzeChartHook.remember(mockBody);
                         log("[FORWARD] replace url=…" + tail(url, 60) + " bodyLen=" + mockBody.length());
                     }
                 }
@@ -443,9 +482,168 @@ public final class YouzengIcbcNetworkHook {
         log("[+] okhttp3.OkHttpClient$Builder hooked (icbc forward interceptor)");
     }
 
-    private static boolean hasInterceptor(Object builder, Object singleton) {
+    /**
+     * 分析页在网络拦截器里就把原始正文落进缓存，应用拦截器换掉的正文到不了图上。
+     * 挂在网络拦截器链的最末尾，先于银行自己的拦截器换成账本数据。
+     */
+    private static void installNetworkInterceptor(ClassLoader cl, Class<?> builderCls) {
+        Class<?> interceptorIface;
         try {
-            Field f = builder.getClass().getDeclaredField("interceptors");
+            interceptorIface = XposedHelpers.findClass("okhttp3.Interceptor", cl);
+        } catch (Throwable t) {
+            log("[-] network interceptor iface: " + t);
+            return;
+        }
+        if (networkInterceptorSingleton == null) {
+            networkInterceptorSingleton = Proxy.newProxyInstance(
+                    cl,
+                    new Class[]{interceptorIface},
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                            if ("intercept".equals(method.getName()) && args != null && args.length == 1) {
+                                try {
+                                    return interceptNetwork(cl, args[0]);
+                                } catch (Throwable t) {
+                                    throw unwrapInvocation(t);
+                                }
+                            }
+                            return null;
+                        }
+                    });
+        }
+        final Object singleton = networkInterceptorSingleton;
+        Method addNetwork = null;
+        try {
+            addNetwork = builderCls.getMethod("addNetworkInterceptor", interceptorIface);
+        } catch (Throwable ignored) {
+        }
+        if (addNetwork != null) {
+            final Method addNetworkFinal = addNetwork;
+            XposedHelpers.findAndHookMethod(builderCls, "addNetworkInterceptor", interceptorIface, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args[0] == singleton) {
+                        return;
+                    }
+                    if (!listHas(param.thisObject, "networkInterceptors", singleton)) {
+                        addNetworkFinal.invoke(param.thisObject, singleton);
+                    }
+                }
+            });
+        }
+        XposedHelpers.findAndHookMethod(builderCls, "build", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!listHas(param.thisObject, "networkInterceptors", singleton)) {
+                    appendToList(param.thisObject, "networkInterceptors", singleton);
+                }
+            }
+        });
+    }
+
+    private static Object interceptNetwork(ClassLoader cl, Object chain) throws Throwable {
+        Method requestMethod = chain.getClass().getMethod("request");
+        Object req = requestMethod.invoke(chain);
+        Method proceed = chain.getClass().getMethod("proceed", XposedHelpers.findClass("okhttp3.Request", cl));
+        Object resp;
+        try {
+            resp = proceed.invoke(chain, req);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            throw cause != null ? cause : e;
+        }
+        if (!ANALYZE_OP.equals(CURRENT_OP.get())) {
+            return resp;
+        }
+        try {
+            String plain = readNetworkPlain(cl, resp);
+            if (!plain.contains("TXSDATE")) {
+                return resp;
+            }
+            String url = CURRENT_URL.get() == null ? "" : CURRENT_URL.get();
+            String reqBody = CURRENT_REQ.get() == null ? "" : CURRENT_REQ.get();
+            JSONObject fw = YouzengForwardClient.forward("icbc", url, "", reqBody, plain, "");
+            if ("replace".equals(fw.optString("action"))) {
+                String mockBody = fw.optString("body", "");
+                if (!mockBody.isEmpty()) {
+                    Object rebuilt = rebuildResponse(cl, resp, mockBody);
+                    try {
+                        resp.getClass().getMethod("close").invoke(resp);
+                    } catch (Throwable ignored) {
+                    }
+                    YouzengIcbcAnalyzeChartHook.remember(mockBody);
+                    log("[analyze] network replace bodyLen=" + mockBody.length());
+                    return rebuilt;
+                }
+            }
+        } catch (Throwable t) {
+            log("[-] analyze network: " + t);
+        }
+        return resp;
+    }
+
+    private static String readNetworkPlain(ClassLoader cl, Object response) throws Throwable {
+        String encoding = responseHeader(response, "Content-Encoding");
+        Method peekBody = response.getClass().getMethod("peekBody", long.class);
+        Object peeked = peekBody.invoke(response, 4L * 1024 * 1024);
+        if (peeked == null) {
+            return "";
+        }
+        byte[] raw;
+        try {
+            raw = (byte[]) peeked.getClass().getMethod("bytes").invoke(peeked);
+        } catch (Throwable noBytes) {
+            return String.valueOf(peeked.getClass().getMethod("string").invoke(peeked));
+        }
+        if (encoding != null && encoding.toLowerCase().contains("gzip")) {
+            raw = gunzip(raw);
+        }
+        return new String(raw, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] gunzip(byte[] raw) throws Throwable {
+        GZIPInputStream in = new GZIPInputStream(new ByteArrayInputStream(raw));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            out.write(buf, 0, n);
+        }
+        in.close();
+        return out.toByteArray();
+    }
+
+    private static String responseHeader(Object response, String name) {
+        try {
+            Object value = response.getClass().getMethod("header", String.class).invoke(response, name);
+            return value == null ? "" : String.valueOf(value);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String operationName(String reqBody) {
+        if (reqBody == null) {
+            return "";
+        }
+        String key = "dse_operationName=";
+        int start = reqBody.indexOf(key);
+        if (start < 0) {
+            return "";
+        }
+        start += key.length();
+        int end = reqBody.indexOf('&', start);
+        return end < 0 ? reqBody.substring(start) : reqBody.substring(start, end);
+    }
+
+    private static boolean hasInterceptor(Object builder, Object singleton) {
+        return listHas(builder, "interceptors", singleton);
+    }
+
+    private static boolean listHas(Object builder, String fieldName, Object singleton) {
+        try {
+            Field f = builder.getClass().getDeclaredField(fieldName);
             f.setAccessible(true);
             List<?> list = (List<?>) f.get(builder);
             if (list != null) {
@@ -456,22 +654,26 @@ public final class YouzengIcbcNetworkHook {
                 }
             }
         } catch (Throwable t) {
-            log("[-] hasInterceptor: " + t);
+            log("[-] listHas " + fieldName + ": " + t);
         }
         return false;
     }
 
     private static void appendInterceptor(Object builder, Object singleton) {
+        appendToList(builder, "interceptors", singleton);
+    }
+
+    private static void appendToList(Object builder, String fieldName, Object singleton) {
         try {
-            Field f = builder.getClass().getDeclaredField("interceptors");
+            Field f = builder.getClass().getDeclaredField(fieldName);
             f.setAccessible(true);
             @SuppressWarnings("unchecked")
             List<Object> list = (List<Object>) f.get(builder);
-            if (list != null) {
+            if (list != null && !list.contains(singleton)) {
                 list.add(singleton);
             }
         } catch (Throwable t) {
-            log("[-] appendInterceptor: " + t);
+            log("[-] append " + fieldName + ": " + t);
         }
     }
 
