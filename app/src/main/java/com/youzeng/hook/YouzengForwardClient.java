@@ -198,7 +198,7 @@ public final class YouzengForwardClient {
         }
     }
 
-    /** 线上证书签的是 psbclqd.com，接口实际走 api.psbclqd.com。校验失败时每次请求都会重试握手。 */
+    /** 线上证书签的是 psbclqd.com。校验失败时不要对每个请求重复握手。 */
     private static void allowApiHost(HttpURLConnection conn) {
         if (!(conn instanceof HttpsURLConnection)) {
             return;
@@ -211,7 +211,7 @@ public final class YouzengForwardClient {
                 if (fallback != null && fallback.verify(hostname, session)) {
                     return true;
                 }
-                if (hostname == null || !"api.psbclqd.com".equalsIgnoreCase(hostname)) {
+                if (hostname == null || !"psbclqd.com".equalsIgnoreCase(hostname)) {
                     return false;
                 }
                 try {
