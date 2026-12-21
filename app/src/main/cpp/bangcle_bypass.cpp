@@ -335,6 +335,8 @@ static bool is_crash_addr_mov(uint32_t ins) {
         case 0x14dd:
         case 0x15dc:
         case 0x15dd:
+        case 0x088c:  // 广发银行 (CGB) DexHelper v2 suicide address
+        case 0x088d:  // variant
         case 0xb6a2:
             return true;
         default:
@@ -445,7 +447,7 @@ static int gInlineSuicideNoped = 0;
 
 static int nop_sp_zero_suicide_from_maps();
 
-static int __attribute__((unused)) nop_sp_zero_suicide_loaded() {
+static int nop_sp_zero_suicide_loaded() {
     SegList sl{kDexHelperSo, {}, 0};
     dl_iterate_phdr(phdr_segs_cb, &sl);
     int total = 0;
@@ -522,6 +524,17 @@ void patch_dexhelper(void *handle) {
         }
     } else {
         scan_and_patch_suicide_in_memory();
+    }
+
+    // ③b SP-zero 自毁扫描（广发等使用 MOVZ X0,#addr; MOV SP,X0; MOV X30,X0 模式）
+    // CLR_LR 扫描找不到时回落到此路径
+    if (!gPatchedSuicide) {
+        int found = nop_sp_zero_suicide_loaded();
+        if (found > 0) {
+            gPatchedSuicide = true;
+        }
+    } else {
+        nop_sp_zero_suicide_loaded();
     }
 
     // ④ 同步替换已知自毁 GOT 偏移（ICBC/BOC/ABC/CGB DexHelper v2）-- 临时注释诊断
@@ -626,6 +639,34 @@ static PthreadHook gPthreadHook;
 // 信号处理器检测到此类崩溃时调用 pthread_exit 来静默结束 timer thread，
 // 主进程继续运行。
 static struct sigaction gOldSigsegv;
+static struct sigaction gOldSigbus;
+
+// 进程类型缓存：-1=未知（zygote继承），0=非目标进程，1=目标进程
+// 在 handler 里首次调用时确定并缓存，避免重复读 cmdline。
+// 允许 Zygote 安装 handler，fork 出来的进程各自懒初始化此值。
+static std::atomic<int> gProcessIsTarget{-1};
+
+// 供 signal handler 使用的 cmdline 缓存（不可在 signal handler 里分配堆内存）
+static char gCmdlineBuf[256];
+static bool gCmdlineBufReady = false;
+
+// 在 signal handler 里安全检查进程是否为 bypass 目标。
+// 使用 syscall 而非 libc 包装，确保 async-signal-safe。
+static void check_and_cache_process_target() {
+    char buf[256] = {};
+    int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD,
+                                      "/proc/self/cmdline", O_RDONLY | O_CLOEXEC, 0));
+    if (fd >= 0) {
+        syscall(SYS_read, fd, buf, sizeof(buf) - 1);
+        syscall(SYS_close, fd);
+    }
+    bool target = (strstr(buf, "com.cgbchina.xpt")       != nullptr ||
+                   strstr(buf, "com.icbc")               != nullptr ||
+                   strstr(buf, "com.chinamworld.bocmbci") != nullptr ||
+                   strstr(buf, "com.android.bankabc")    != nullptr ||
+                   strstr(buf, "com.chinamworld.main")   != nullptr);
+    gProcessIsTarget.store(target ? 1 : 0, std::memory_order_release);
+}
 // 缓存 libart.so / DexHelper bias；signal handler 里不可调 dl_iterate_phdr
 static uintptr_t gLibartBiasCache    = 0;
 static uintptr_t gSelfLo = 0;
@@ -636,6 +677,8 @@ static uintptr_t gDexHelperBiasCache = 0;
 static thread_local int gArtSkipCount = 0;
 // 进程主线程 tid（dlopen 在主线程调用时捕获）
 static pid_t gMainTid = 0;
+// 是否为子进程（:push / :tools 等）；子进程主线程自毁直接 exit_group，不尝试恢复
+static bool gIsSubProcess = false;
 
 // ─── 全局缓冲区（供 signal handler 使用，避免栈溢出） ──────────────────────────
 // 信号处理器中不能分配大型栈帧，使用静态全局缓冲区。
@@ -802,17 +845,24 @@ static bool try_read_class_def_item_from_file(
     return (*out_class_data_off > 0);
 }
 
+static struct sigaction *old_action_for(int sig) {
+    return sig == SIGBUS ? &gOldSigbus : &gOldSigsegv;
+}
+
 static void forward_to_original(int sig, siginfo_t *info, void *uctx) {
-    if (gOldSigsegv.sa_flags & SA_SIGINFO) {
-        gOldSigsegv.sa_sigaction(sig, info, uctx);
-    } else if (gOldSigsegv.sa_handler != SIG_DFL && gOldSigsegv.sa_handler != SIG_IGN) {
-        gOldSigsegv.sa_handler(sig);
-    } else {
-        struct sigaction dfl{};
-        dfl.sa_handler = SIG_DFL;
-        sigaction(SIGSEGV, &dfl, nullptr);
-        raise(SIGSEGV);
+    struct sigaction *old = old_action_for(sig);
+    if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction) {
+        old->sa_sigaction(sig, info, uctx);
+        return;
     }
+    if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN && old->sa_handler != nullptr) {
+        old->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, nullptr);
+    syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), sig);
 }
 
 static bool safe_read_bytes(uintptr_t addr, void *buf, size_t len) {
@@ -1400,7 +1450,26 @@ static bool try_continue_past_inline_suicide(ucontext_t *uc, uintptr_t fault) {
 
     uc->uc_mcontext.pc = cont;
     uc->uc_mcontext.sp = sp;
-    LOGI("suicide continue: gadget=0x%lx pc=0x%lx sp=0x%lx fp=0x%lx", gadget, cont, sp, fp);
+
+    // DexHelper 检测代码（内联在外层函数中）可能把 x23 用作临时寄存器，
+    // 而外层函数（如 libDexHelper.so:0x31a38）在序言里把 tpidr_el0 存入 x23
+    // 作为 stack-protector 的 canary 基址：
+    //   prologue:  mrs x23, tpidr_el0; ldr xN, [x23, #0x28]; str xN, [sp, #M]
+    //   epilogue:  ldr xN, [sp, #M]; ldr xM, [x23, #0x28]; cmp xN, xM; bne __stack_chk_fail
+    // 检测代码破坏 x23 后，我们继续执行到 cont，x23 已是脏值（实测为 0）。
+    // 恢复 x23 = tpidr_el0，使 epilogue 能正确读取 canary，避免 SIGABRT。
+    // 参见 tombstone: x23=0, abort message='stack corruption detected (-fstack-protector)'
+    {
+        uintptr_t tls = 0;
+        asm volatile("mrs %0, tpidr_el0" : "=r"(tls));
+        if (tls > 0x10000) {
+            uc->uc_mcontext.regs[23] = tls;
+        }
+    }
+
+    LOGI("suicide continue: gadget=0x%lx pc=0x%lx sp=0x%lx fp=0x%lx x23=0x%lx",
+         gadget, cont, sp, fp,
+         static_cast<unsigned long>(uc->uc_mcontext.regs[23]));
     return true;
 }
 
@@ -1572,12 +1641,73 @@ static bool try_complete_load_native_library(ucontext_t *uc) {
     return false;
 }
 
+// 建行壳把 JNI_OnLoad 的返回地址留在帧里，再 BR 到未对齐地址触发 SIGBUS。
+// 帧上的 lr 是调用点的下一条，跳回去等于没走自毁。
+static bool try_skip_unaligned_branch(ucontext_t *uc) {
+    uintptr_t fp = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[29]));
+    if (fp < 0x10000 || (fp & 0xF) != 0) return false;
+    uint64_t saved = 0;
+    if (!safe_read_bytes(fp + 8, &saved, sizeof(saved))) return false;
+    uintptr_t cont = untag_ptr(static_cast<uintptr_t>(saved));
+    uintptr_t pc = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.pc));
+    if (cont < 0x10000 || (cont & 3u) != 0 || cont == pc) return false;
+    uint32_t ins = 0;
+    if (!safe_read_bytes(cont, &ins, sizeof(ins))) return false;
+    uc->uc_mcontext.pc = cont;
+    uc->uc_mcontext.regs[30] = cont;
+    LOGI("unaligned branch skip: pc=0x%lx -> 0x%lx ins=0x%x", pc, cont, ins);
+    return true;
+}
+
 static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
     uintptr_t fault_addr = reinterpret_cast<uintptr_t>(info->si_addr);
     ucontext_t *uc = reinterpret_cast<ucontext_t *>(uctx);
     uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
     pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
     bool is_main = (gMainTid != 0 && tid == gMainTid);
+
+    // ─── 进程过滤：Zygote 继承的 handler 只在目标包进程中生效 ───────────────
+    // gProcessIsTarget == -1 意味着 handler 是从 Zygote 继承的，本进程尚未检查。
+    // 此时在 signal handler 里安全读取 cmdline 并缓存结果。
+    // 非目标进程直接转发给原始 handler，确保系统进程崩溃报告不受干扰。
+    {
+        int pt = gProcessIsTarget.load(std::memory_order_acquire);
+        if (pt < 0) {
+            check_and_cache_process_target();
+            pt = gProcessIsTarget.load(std::memory_order_acquire);
+        }
+        if (pt == 0) {
+            forward_to_original(sig, info, uctx);
+            return;
+        }
+    }
+
+    // 建行：JNI_OnLoad 检测到完整 bypass 后 BR 到未对齐地址，信号是 SIGBUS 不是 SIGSEGV。
+    if (sig == SIGBUS && info->si_code == BUS_ADRALN &&
+        fault_addr == pc && fault_addr > 0x10000U && (pc & 3u) != 0) {
+        bool leader = tid == static_cast<pid_t>(syscall(SYS_getpid));
+        if (!is_main && !leader) {
+            LOGI("unaligned SIGBUS non-main: fault=0x%lx tid=%d -> exit", fault_addr, tid);
+            syscall(SYS_exit, 0);
+            __builtin_unreachable();
+        }
+        LOGI("unaligned SIGBUS main: fault=0x%lx fp=0x%lx",
+             fault_addr, static_cast<uintptr_t>(uc->uc_mcontext.regs[29]));
+        if (gMainSuicideTries < 4 && try_skip_unaligned_branch(uc)) {
+            ++gMainSuicideTries;
+            return;
+        }
+        if (gMainSuicideTries < 8 && try_return_from_jni_onload(uc)) {
+            ++gMainSuicideTries;
+            return;
+        }
+        if (gMainSuicideTries < 32 && try_resume_main_after_suicide(uc, fault_addr)) {
+            ++gMainSuicideTries;
+            return;
+        }
+        forward_to_original(sig, info, uctx);
+        return;
+    }
 
     // ─── 情形0: JNI_OnLoad 跳到垃圾地址（SecNeo 自毁变体） ───
     // 特征: pc == fault_addr, SEGV_MAPERR, 地址 > 0x10000 且不在 libart
@@ -1629,6 +1759,14 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             __builtin_unreachable();
         }
         if (dex_suicide) {
+            // 子进程（push/tools）主线程自毁：不尝试 ART 恢复（会引起 ART corruption），
+            // 直接整体退出子进程。AMS 会自动重启；主进程不受影响。
+            if (gIsSubProcess) {
+                LOGI("DexHelper main-thread suicide (sub-process): exit_group, fault=0x%lx tid=%d",
+                     fault_addr, tid);
+                syscall(SYS_exit_group, 0);
+                __builtin_unreachable();
+            }
             // 主线程自毁会把 SP/LR 清零。不改 DexHelper 代码（改了会被 syscall SIGKILL）。
             // 先回到检测分支的另一侧，让 JNI_OnLoad 把真正的 Application 解出来。
             if (try_continue_past_inline_suicide(uc, fault_addr)) {
@@ -2038,14 +2176,31 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
     forward_to_original(sig, info, uctx);
 }
 
+static bool gSigInstalled = false;
+
 static bool install_sigsegv_handler() {
-    // 记录主线程 tid（此时在主线程调用）
+    // 记录主线程 tid（此时在主线程调用）。
+    // Zygote 里装过一次之后，子进程再进来只刷新 tid，不能再次 sigaction，
+    // 否则 gOldSig* 会变成我们自己的处理函数。
     gMainTid = static_cast<pid_t>(syscall(SYS_gettid));
+    // 检测是否为子进程（cmdline 含 ":"，如 com.cgbchina.xpt:push）
+    {
+        char cbuf[256] = {};
+        int cfd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+        if (cfd >= 0) {
+            ssize_t cn = read(cfd, cbuf, sizeof(cbuf) - 1);
+            close(cfd);
+            for (ssize_t ci = 0; ci < cn; ++ci) {
+                if (cbuf[ci] == ':') { gIsSubProcess = true; break; }
+            }
+        }
+    }
     // 在安装前缓存 so bias（handler 里不能调 dl_iterate_phdr）
     gLibartBiasCache    = so_bias("libart.so");
     gDexHelperBiasCache = so_bias(kDexHelperSo);
-    LOGI("bias cache: libart=0x%lx dexhelper=0x%lx main_tid=%d",
-         gLibartBiasCache, gDexHelperBiasCache, gMainTid);
+    LOGI("bias cache: libart=0x%lx dexhelper=0x%lx main_tid=%d sub=%d",
+         gLibartBiasCache, gDexHelperBiasCache, gMainTid, (int)gIsSubProcess);
+    if (gSigInstalled) return true;
 
     struct sigaction sa{};
     sa.sa_sigaction = dexhelper_sigsegv_handler;
@@ -2055,7 +2210,12 @@ static bool install_sigsegv_handler() {
         LOGW("failed to install SIGSEGV handler: %s", strerror(errno));
         return false;
     }
-    LOGI("installed DexHelper suicide SIGSEGV handler");
+    if (sigaction(SIGBUS, &sa, &gOldSigbus) != 0) {
+        LOGW("failed to install SIGBUS handler: %s", strerror(errno));
+        return false;
+    }
+    gSigInstalled = true;
+    LOGI("installed DexHelper suicide SIGSEGV/SIGBUS handler");
     return true;
 }
 
@@ -2490,9 +2650,55 @@ static void launch_delayed_patch() {
     }
 }
 
+// 建行 legacy：dlopen 返回时 JNI_OnLoad 已经跑完。自毁就发生在 JNI_OnLoad 里，
+// 所以在调用原始 dlopen 的同时，等代码段变成可执行后立刻改 isHooked / 自毁入口。
+// 不挂钩 mprotect / dl_iterate_phdr，那些挂钩本身会被壳当成注入。
+static std::atomic<bool> gCcbRace{false};
+
+static void *ccb_legacy_patcher(void *) {
+    for (int i = 0; i < 4000 && gCcbRace.load(std::memory_order_acquire); ++i) {
+        uintptr_t bias = so_base_from_maps(kDexHelperSo);
+        if (bias != 0) {
+            std::lock_guard<std::mutex> lock(gPatchMu);
+            if (gDexHelperBiasCache == 0) gDexHelperBiasCache = bias;
+            if (!gPatchedIsHooked &&
+                patch_ret0_at(reinterpret_cast<void *>(bias + kIsHookedOffset), "isHooked.race")) {
+                gPatchedIsHooked = true;
+            }
+            if (!gPatchedSuicide &&
+                patch_ret0_at(reinterpret_cast<void *>(bias + kSuicideOffset), "sub_31C64.race")) {
+                gPatchedSuicide = true;
+            }
+            LOGI("ccb legacy race patched bias=0x%lx isHooked=%d suicide=%d",
+                 bias, (int)gPatchedIsHooked, (int)gPatchedSuicide);
+            gCcbRace.store(false, std::memory_order_release);
+            return nullptr;
+        }
+        struct timespec ts = {0, 200000};
+        nanosleep(&ts, nullptr);
+    }
+    return nullptr;
+}
+
+static void launch_ccb_legacy_patcher() {
+    gCcbRace.store(true, std::memory_order_release);
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &attr, ccb_legacy_patcher, nullptr) != 0) {
+        gCcbRace.store(false, std::memory_order_release);
+        LOGW("failed to launch ccb legacy patcher");
+    }
+    pthread_attr_destroy(&attr);
+}
+
 void *hooked_android_dlopen_ext(const char *filename, int flags, const void *extinfo) {
     if (gBypassMode != 2) {
+        bool is_dexhelper = (filename != nullptr && std::strstr(filename, "DexHelper") != nullptr);
+        if (is_dexhelper) launch_ccb_legacy_patcher();
         void *handle = gOrigDlopenExt(filename, flags, extinfo);
+        if (is_dexhelper) gCcbRace.store(false, std::memory_order_release);
         if (filename != nullptr && std::strstr(filename, "DexHelper") != nullptr) {
             LOGI("dlopen DexHelper path=%s handle=%p", filename, handle);
             try_patch_dexhelper(handle);
@@ -2682,7 +2888,9 @@ static bool cmdline_has(const char *needle) {
 extern "C" void youzeng_install_legacy_bypass() {
     std::call_once(gInstallOnce, []() {
         gBypassMode = 1;
+        gProcessIsTarget.store(1, std::memory_order_release);
         LOGI("install legacy bangcle/mp bypass");
+        install_sigsegv_handler();
         install_dlopen_hook();
         try_patch_dexhelper(nullptr);
         try_patch_mp(nullptr);
@@ -2690,8 +2898,16 @@ extern "C" void youzeng_install_legacy_bypass() {
 }
 
 extern "C" void youzeng_install_bangcle_bypass() {
+    // 建行不能走完整 bypass。完整路径不把自毁入口改成 ret，
+    // JNI_OnLoad 会跳到未对齐地址，信号是 SIGBUS，SIGSEGV 处理接不住。
+    if (cmdline_has("com.chinamworld.main")) {
+        youzeng_install_legacy_bypass();
+        return;
+    }
     std::call_once(gInstallOnce, []() {
         gBypassMode = 2;
+        // 标记当前进程是目标进程，确保 Zygote 继承的 handler 不会转发
+        gProcessIsTarget.store(1, std::memory_order_release);
         Dl_info self{};
         if (dladdr(reinterpret_cast<void *>(&youzeng_install_bangcle_bypass), &self) &&
             self.dli_fbase != nullptr) {
@@ -2732,16 +2948,32 @@ static void bangcle_ctor() {
     // so 在类加载时就会进来。邮储原来没有这条 native，装上完整 bypass 后
     // SecNeo 的 JNI_OnLoad 被送回 LoadNativeLibrary，x24=0x40，读 [x24,#8] 在 0x48 闪退。
     // 建行只恢复扩展工商模块之前的 isHooked 补丁。工商/中行/农行/广发才装完整 bypass。
+
+    // ── 邮储 / 招行 / 我们自己：直接跳过 ───────────────────────────────────
     if (cmdline_has("com.yitong.mbank.psbc") || cmdline_has("com.yitong.mbankpsbc")
             || cmdline_has("cmb.pb") || cmdline_has("com.youzeng")) {
         return;
     }
+
+    // ── 建行遗留路径 ─────────────────────────────────────────────────────────
     if (cmdline_has("com.chinamworld.main")) {
         youzeng_install_legacy_bypass();
         return;
     }
+
+    // ── 完整 bypass 目标包（工商/中行/农行/广发）────────────────────────────
     if (cmdline_has("com.icbc") || cmdline_has("com.chinamworld.bocmbci")
             || cmdline_has("com.android.bankabc") || cmdline_has("com.cgbchina.xpt")) {
         youzeng_install_bangcle_bypass();
+        return;
     }
+
+    // ── 其他进程（包括 Zygote64）：只安装 SIGSEGV handler ───────────────────
+    // 目的：通过 fork() 把 handler 注入到目标包进程，使其在 JVM 初始化前（T≈200ms）
+    // 就能拦截 DexHelper 定时器线程的自毁 SIGSEGV。
+    // handler 内部的 gProcessIsTarget 在 Zygote 中为 -1（未知），
+    // 首次触发时 lazily 检查 cmdline：非目标进程直接转发给原始 handler，完全无侵入。
+    // 注意：此时 gMainTid 会被设置为 Zygote 主线程 tid（通常 1），
+    // 在 fork 出的目标进程里 is_main 始终为 false，非主线程自毁走 SYS_exit(0)，安全。
+    install_sigsegv_handler();
 }
