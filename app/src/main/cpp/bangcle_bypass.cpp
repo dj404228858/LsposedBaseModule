@@ -356,7 +356,7 @@ static bool is_crash_addr_mov(uint32_t ins) {
 
 // 固定偏移上的 isHooked 才该改成 ret 0。邮储 0x32780 解压后是
 // str x23, [x19, #0x18]（高字节 0xF9），不是函数入口。
-static bool __attribute__((unused)) looks_like_fn_prologue(uint32_t insn) {
+static bool looks_like_fn_prologue(uint32_t insn) {
     if (insn == 0xD503233Fu || insn == 0xD65F03C0u) return true;
     uint8_t hi = static_cast<uint8_t>(insn >> 24);
     return hi == 0xA9u || hi == 0xD1u || hi == 0xD2u;
@@ -1293,9 +1293,16 @@ static void refill_jni_onload_regs(ucontext_t *uc, uintptr_t lr, uintptr_t sp, u
     }
     // 函数入口用 tpidr_el0 当 x23 写入 canary。自毁把 x23 打脏后，
     // 出口的 stack_chk 会把 [x23,#0x28] 和帧上的 canary 比，对不上就 SIGABRT。
+    // 同理：LoadNativeLibrary 把 Thread* 存在 x25（callee-saved）。
+    // DexHelper 检测代码把 x25 清零后，从 JNI_OnLoad 返回，LoadNativeLibrary 用 x25
+    // 调用 Thread::SetClassLoaderOverride → null dereference → SIGSEGV。
+    // 恢复 x23 和 x25 均为 tpidr_el0（Android/ART 上 tpidr_el0 == Thread*）。
     uintptr_t tls = 0;
     asm volatile("mrs %0, tpidr_el0" : "=r"(tls));
-    if (tls > 0x10000) uc->uc_mcontext.regs[23] = tls;
+    if (tls > 0x10000) {
+        uc->uc_mcontext.regs[23] = tls;
+        uc->uc_mcontext.regs[25] = tls;  // x25=Thread* for LoadNativeLibrary
+    }
 }
 
 static bool addr_in_self(uintptr_t pc) {
@@ -2366,11 +2373,25 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
             uintptr_t ih_addr = bias + kIsHookedOffset;
             LOGI("mprotect hook: DexHelper exec addr=0x%lx len=0x%lx; probe@0x%lx",
                  a, len, ih_addr);
-            // 0x32780 是其它行 DexHelper 的 isHooked。工商这版该地址落在函数中部，
-            // 写成 mov x0,#0; ret 会让 JNI_OnLoad 不走 epilogue 就返回 0，
-            // ART 随后在 "Bad JNI version" 里对野指针 memcpy（启动闪退）。
-            LOGI("mprotect hook: skip fixed isHooked offset 0x%lx", ih_addr);
-            (void)ih_addr;
+            if (proc_is_cgb()) {
+                // 广发银行（CGB）DexHelper：0x32780 是合法的 isHooked 函数入口。
+                // 解密完成后 mprotect PROT_EXEC 触发此 hook，此时正是 patch 的最佳时机。
+                std::lock_guard<std::mutex> lk(gPatchMu);
+                if (!gPatchedIsHooked) {
+                    if (patch_ret0_at(reinterpret_cast<void*>(ih_addr), "isHooked.cgb.mprotect"))
+                        gPatchedIsHooked = true;
+                }
+                if (!gPatchedSuicide) {
+                    uintptr_t su_addr = bias + kSuicideOffset;
+                    if (patch_ret0_at(reinterpret_cast<void*>(su_addr), "suicide.cgb.mprotect"))
+                        gPatchedSuicide = true;
+                }
+            } else {
+                // 工商等其它行：0x32780 落在函数中部，改 ret0 会让 JNI_OnLoad 中途返回，
+                // ART 随后在 "Bad JNI version" 里对野指针 memcpy（启动闪退）。
+                LOGI("mprotect hook: skip fixed isHooked offset 0x%lx", ih_addr);
+                (void)ih_addr;
+            }
         }
     }
     return ret;
@@ -2620,10 +2641,40 @@ static void *ishooked_race_patcher(void *) {
         return nullptr;
     }
 
-    // 固定偏移 0x32780 只属于其它行的 isHooked。工商 DexHelper 上这里不是函数入口，
-    // 改成 ret 0 会把 JNI_OnLoad 从函数中部直接返回，寄存器不恢复。
-    LOGI("race-patcher: skip fixed isHooked offset bias=0x%lx off=0x%lx",
-         bias, kIsHookedOffset);
+    if (!proc_is_cgb()) {
+        // 固定偏移 0x32780 只属于其它行的 isHooked。工商 DexHelper 上这里不是函数入口，
+        // 改成 ret 0 会把 JNI_OnLoad 从函数中部直接返回，寄存器不恢复。
+        LOGI("race-patcher: skip fixed isHooked offset bias=0x%lx off=0x%lx",
+             bias, kIsHookedOffset);
+        return nullptr;
+    }
+
+    // 广发银行（CGB）：0x32780 是 isHooked 函数入口。
+    // DexHelper 在 DT_INIT_ARRAY 里解密代码段（rwx 段），解密后该地址变为合法函数序言。
+    // 等待解密完成（first instruction looks like a function prologue），再 patch。
+    uintptr_t ih = bias + kIsHookedOffset;
+    for (int wait = 0; wait < 2000; ++wait) {
+        uint32_t insn = 0;
+        if (safe_read_bytes(ih, &insn, sizeof(insn)) && looks_like_fn_prologue(insn)) {
+            LOGI("race-patcher: CGB isHooked@0x%lx decrypted insn=0x%x, patching...", ih, insn);
+            std::lock_guard<std::mutex> lk(gPatchMu);
+            if (!gPatchedIsHooked) {
+                if (patch_ret0_at(reinterpret_cast<void*>(ih), "isHooked.cgb.race"))
+                    gPatchedIsHooked = true;
+            }
+            if (!gPatchedSuicide) {
+                uintptr_t su = bias + kSuicideOffset;
+                if (patch_ret0_at(reinterpret_cast<void*>(su), "suicide.cgb.race"))
+                    gPatchedSuicide = true;
+            }
+            LOGI("race-patcher: CGB done isHooked=%d suicide=%d",
+                 (int)gPatchedIsHooked, (int)gPatchedSuicide);
+            return nullptr;
+        }
+        struct timespec ts = {0, 500000};  // 500 μs
+        nanosleep(&ts, nullptr);
+    }
+    LOGI("race-patcher: CGB wait timeout, isHooked not decrypted yet");
     return nullptr;
 }
 
