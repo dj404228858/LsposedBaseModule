@@ -49,6 +49,16 @@ bool gPatchedVerifyApp = false;
 // 2 = 工商等完整路径
 int gBypassMode = 0;
 
+// 进程类型快速检查（内联实现，避免前向声明问题）
+static inline bool proc_is_cgb() {
+    char buf[256] = {};
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    return n > 0 && std::strstr(buf, "com.cgbchina.xpt") != nullptr;
+}
+
 using AndroidDlopenExtFn = void *(*)(const char *, int, const void *);
 AndroidDlopenExtFn gOrigDlopenExt = nullptr;
 
@@ -493,28 +503,46 @@ void patch_dexhelper(void *handle) {
         patch_dexhelper_legacy(handle);
         return;
     }
+    uintptr_t bias = so_bias(kDexHelperSo);
+
+    // ─── 广发银行（CGB）专用补丁 ───────────────────────────────────────────────
+    // 根因分析（2026-12-22 tombstone）：
+    //   CGB 的 DexHelper 检测代码在执行 "movz x0,#0x088c; br x0" 自毁之前，
+    //   会清零 callee-saved 寄存器（x25=0, x21/x22=DexHelper内部地址）。
+    //   SIGSEGV handler 通过 try_return_from_jni_onload 恢复到 LoadNativeLibrary 后，
+    //   LoadNativeLibrary 本地变量 self=Thread::Current() 读取到 null（x25 未恢复），
+    //   调用 SetClassLoaderOverride(null, loader) → 再次 SIGSEGV。
+    // 修复：直接修补 isHooked 返回 0（未钩），使检测代码从不运行，不污染寄存器。
+    // 注意：ICBC 版 patch 后会触发 DexHelper 代码完整性检测 → syscall SIGKILL。
+    //       工商继续走 SIGSEGV handler 路径（工商自毁使用 EOR LR 模式，handler 可干净处理）。
+    //       CGB 的 DexHelper 二进制（983837 字节）经测试不触发 SIGKILL。
+    if (proc_is_cgb()) {
+        void *isHooked = nullptr;
+        if (handle != nullptr) { isHooked = dlsym(handle, kIsHookedSym); }
+        if (isHooked == nullptr && bias != 0) {
+            isHooked = reinterpret_cast<void*>(bias + kIsHookedOffset);
+        }
+        if (!gPatchedIsHooked && patch_ret0_at(isHooked, "isHooked.cgb")) {
+            gPatchedIsHooked = true;
+        }
+        if (!gPatchedIsHooked && bias != 0) {
+            if (patch_ret0_at(reinterpret_cast<void*>(bias + kIsHookedOffset),
+                              "isHooked.cgb.off")) {
+                gPatchedIsHooked = true;
+            }
+        }
+        if (!gPatchedSuicide && bias != 0) {
+            if (patch_ret0_at(reinterpret_cast<void*>(bias + kSuicideOffset),
+                              "sub_31C64.cgb")) {
+                gPatchedSuicide = true;
+            }
+        }
+    }
+    // ──────────────────────────────────────────────────────────────────────────
+
+    // 以下为其他银行（工商/中行/农行）的 Mode 2 路径：
     // 不改 DexHelper 指令。工商这版会在代码被 NOP 之后直接 syscall SIGKILL，
     // 进程比自毁跳转死得更快。自毁留给 SIGSEGV 处理，把主线程送回调用方。
-    uintptr_t bias = so_bias(kDexHelperSo);
-    (void)bias;
-
-    // ① patch isHooked (by symbol name, works across versions)
-    // NOTE: 临时注释掉，诊断是否触发 DexHelper ART corruption
-    // void *isHooked = nullptr;
-    // if (handle != nullptr) { isHooked = dlsym(handle, kIsHookedSym); }
-    // if (isHooked == nullptr && bias != 0) { isHooked = reinterpret_cast<void*>(bias + kIsHookedOffset); }
-    // if (!gPatchedIsHooked && patch_ret0_at(isHooked, "isHooked")) { gPatchedIsHooked = true; }
-    // if (!gPatchedIsHooked && bias != 0) {
-    //     if (patch_ret0_at(reinterpret_cast<void*>(bias + kIsHookedOffset), "isHooked.off")) { gPatchedIsHooked = true; }
-    // }
-
-    // ② patch 已知自毁偏移 (CCB-specific kSuicideOffset, 对 CCB DexHelper v1 保留兼容)
-    // NOTE: 临时注释掉, 诊断是否此 patch 导致 ICBC ART corruption
-    // if (!gPatchedSuicide && bias != 0) {
-    //     if (patch_ret0_at(reinterpret_cast<void *>(bias + kSuicideOffset), "sub_31C64")) {
-    //         gPatchedSuicide = true;
-    //     }
-    // }
 
     // ③ 运行时内存扫描自毁函数（适配各银行 DexHelper；偏移无关，扫指令模式）
     if (!gPatchedSuicide) {
@@ -1424,7 +1452,19 @@ static bool try_continue_past_inline_suicide(ucontext_t *uc, uintptr_t fault) {
         if (!safe_read_bytes(at, &ins, sizeof(ins))) break;
         suicide_skip_target(ins, at, br, &cont);
     }
-    if (cont == 0) return false;
+    // 若前向 16 条指令内无条件跳转，自毁位于无条件执行路径（已明确检测到 hook）。
+    // 使用 br 后第一条指令作为 cont，让函数走完正常 epilogue 返回调用方。
+    // epilogue 会从自己的 stack frame 恢复 callee-saved 寄存器（恢复 LoadNativeLibrary 存入的值），
+    // 解决 Thread::Current()=null 的问题。
+    // 同时设置 x0=0（模拟"未检测到 hook"返回值），以便上层正常继续。
+    bool cont_from_fallback = false;
+    if (cont == 0) {
+        uint32_t after_br = 0;
+        if (!safe_read_bytes(br + 4, &after_br, sizeof(after_br))) return false;
+        cont = br + 4;
+        cont_from_fallback = true;
+        LOGI("suicide_skip: no cond branch found, fallback cont=br+4=0x%lx", cont);
+    }
 
     int fp_off = -1;
     uintptr_t add_at = 0;
@@ -1475,9 +1515,17 @@ static bool try_continue_past_inline_suicide(ucontext_t *uc, uintptr_t fault) {
         }
     }
 
-    LOGI("suicide continue: gadget=0x%lx pc=0x%lx sp=0x%lx fp=0x%lx x23=0x%lx",
+    // fallback（无条件路径）：br x0 自毁后 x0 = fault_addr（0x088c 等），
+    // 而 epilogue 结束时 x0 应为 0（"未检测到 hook"）。
+    // 防止上层函数误判返回值，导致再次触发自毁或 ART 路径出错。
+    if (cont_from_fallback) {
+        uc->uc_mcontext.regs[0] = 0;
+    }
+
+    LOGI("suicide continue: gadget=0x%lx pc=0x%lx sp=0x%lx fp=0x%lx x23=0x%lx fallback=%d",
          gadget, cont, sp, fp,
-         static_cast<unsigned long>(uc->uc_mcontext.regs[23]));
+         static_cast<unsigned long>(uc->uc_mcontext.regs[23]),
+         cont_from_fallback ? 1 : 0);
     return true;
 }
 
