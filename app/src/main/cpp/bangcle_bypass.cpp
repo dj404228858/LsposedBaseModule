@@ -649,6 +649,8 @@ static std::atomic<int> gProcessIsTarget{-1};
 // 供 signal handler 使用的 cmdline 缓存（不可在 signal handler 里分配堆内存）
 static char gCmdlineBuf[256];
 static bool gCmdlineBufReady = false;
+// 进程主线程 tid（bangcle_ctor 在 Zygote 中捕获；fork 后在第一次 SIGSEGV 时修正为目标进程主线程 TID）
+static pid_t gMainTid = 0;
 
 // 在 signal handler 里安全检查进程是否为 bypass 目标。
 // 使用 syscall 而非 libc 包装，确保 async-signal-safe。
@@ -666,6 +668,16 @@ static void check_and_cache_process_target() {
                    strstr(buf, "com.android.bankabc")    != nullptr ||
                    strstr(buf, "com.chinamworld.main")   != nullptr);
     gProcessIsTarget.store(target ? 1 : 0, std::memory_order_release);
+    if (target) {
+        // bangcle_ctor() 在 Zygote 中运行，gMainTid 被设置为 Zygote 的 TID（非目标进程主线程）。
+        // fork 出目标进程后第一次进入信号处理函数时在此修正：
+        // Android 进程主线程的 TID == PID。
+        pid_t cur_tid = static_cast<pid_t>(syscall(SYS_gettid));
+        pid_t cur_pid = static_cast<pid_t>(syscall(SYS_getpid));
+        if (cur_tid == cur_pid) {
+            gMainTid = cur_tid;  // 更正为目标进程的真实主线程 TID
+        }
+    }
 }
 // 缓存 libart.so / DexHelper bias；signal handler 里不可调 dl_iterate_phdr
 static uintptr_t gLibartBiasCache    = 0;
@@ -675,8 +687,6 @@ static uintptr_t gQuickToInterp = 0;
 static uintptr_t gDexHelperBiasCache = 0;
 // ART crash skip 计数，防止无限循环（每个线程独立）
 static thread_local int gArtSkipCount = 0;
-// 进程主线程 tid（dlopen 在主线程调用时捕获）
-static pid_t gMainTid = 0;
 // 是否为子进程（:push / :tools 等）；子进程主线程自毁直接 exit_group，不尝试恢复
 static bool gIsSubProcess = false;
 
@@ -1377,21 +1387,19 @@ static bool try_continue_past_inline_suicide(ucontext_t *uc, uintptr_t fault) {
             }
             size_t nw = nbyte / 4;
             for (size_t k = 0; k + 3 < nw; ++k) {
-                if (buf[k] != 0xD2800000u || buf[k + 1] != 0x9100001Fu || buf[k + 2] != 0xAA0003FEu) {
+                // 匹配自毁序列：movz x0, #N; add sp, sp, #0; mov x30, x0
+                // N 的低 16 位必须等于 fault 地址的低 16 位。
+                // 兼容两类 DexHelper：
+                //   fault=0      → movz x0, #0     (0xD2800000)  ICBC/BOC/ABC/CCB
+                //   fault=0x088c → movz x0, #0x088c (0xD2811180) 广发银行
+                // ARM64 编码：movz x0, #imm16 = (D2800000 | (imm16<<5))，hw=0，Rd=x0
+                if ((buf[k] & 0xFF80001Fu) != 0xD2800000u               // movz x0 (hw=0, Rd=x0)
+                    || ((buf[k] >> 5) & 0xFFFFu) != (fault & 0xFFFFu)   // imm16 == fault[15:0]
+                    || buf[k + 1] != 0x9100001Fu                          // add sp, sp, #0
+                    || buf[k + 2] != 0xAA0003FEu) {                       // mov x30, x0
                     continue;
                 }
-                bool hit = false;
-                size_t from = k > 8 ? k - 8 : 0;
-                for (size_t j = from; j < k; ++j) {
-                    uint32_t ins = buf[j];
-                    uint32_t top = ins & 0xFF800000u;
-                    uint32_t topk = ins & 0xFFE00000u;
-                    bool mov = top == 0xD2800000u || top == 0x52800000u ||
-                               topk == 0xF2800000u || topk == 0xF2A00000u ||
-                               topk == 0x72800000u || topk == 0x72A00000u;
-                    if (mov && ((ins >> 5) & 0xFFFFu) == (fault & 0xFFFFu)) hit = true;
-                }
-                if (!hit) continue;
+                bool hit = true;  // buf[k] 本身携带 fault 地址，无需向前扫描
                 int maxk = 8;
                 if (k + static_cast<size_t>(maxk) > nw) maxk = static_cast<int>(nw - k);
                 for (int n = 3; n < maxk; ++n) {
@@ -1675,6 +1683,8 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         if (pt < 0) {
             check_and_cache_process_target();
             pt = gProcessIsTarget.load(std::memory_order_acquire);
+            // check_and_cache_process_target() 可能更新了 gMainTid（Zygote fork 修正），重新计算
+            is_main = (gMainTid != 0 && tid == gMainTid);
         }
         if (pt == 0) {
             forward_to_original(sig, info, uctx);
