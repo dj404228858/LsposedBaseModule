@@ -1648,9 +1648,6 @@ static bool try_return_from_jni_onload(ucontext_t *uc) {
     uc->uc_mcontext.sp = sp;
     uc->uc_mcontext.regs[30] = site;
     uc->uc_mcontext.regs[0] = 0x10006;
-    // DexHelper 的 JNI_OnLoad 被中断，gDexLoading 需要在这里释放，
-    // 否则 hook_pthread_create 包裹的工人线程永久阻塞 → ANR。
-    gDexLoading.store(false, std::memory_order_release);
     LOGI("jni_onload abi return: lr=0x%lx sp=0x%lx fp=0x%lx x20=0x%llx x24=0x%llx",
          site, sp, fp,
          static_cast<unsigned long long>(uc->uc_mcontext.regs[20]),
@@ -2379,21 +2376,18 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
             if (proc_is_cgb()) {
                 // 广发银行（CGB）DexHelper：0x32780 是合法的 isHooked 函数入口。
                 // 解密完成后 mprotect PROT_EXEC 触发此 hook，此时正是 patch 的最佳时机。
-                // 注意：patch_ret0_at 内部调用 mprotect_rwx → mprotect，
-                //       必须先设 gInMprotectHook = true，否则递归进 hooked_mprotect 再次
-                //       尝试获取 gPatchMu → 自死锁。
+                // 注意：不能在此持 gPatchMu，否则 patch_ret0_at→mprotect_rwx→mprotect()
+                // 会再次进入本函数，试图加同一把锁，导致同线程自死锁。
+                // 用 gInMprotectHook = true 防止 patch_ret0_at 内的 mprotect 触发递归。
                 gInMprotectHook = true;
-                {
-                    std::lock_guard<std::mutex> lk(gPatchMu);
-                    if (!gPatchedIsHooked) {
-                        if (patch_ret0_at(reinterpret_cast<void*>(ih_addr), "isHooked.cgb.mprotect"))
-                            gPatchedIsHooked = true;
-                    }
-                    if (!gPatchedSuicide) {
-                        uintptr_t su_addr = bias + kSuicideOffset;
-                        if (patch_ret0_at(reinterpret_cast<void*>(su_addr), "suicide.cgb.mprotect"))
-                            gPatchedSuicide = true;
-                    }
+                if (!gPatchedIsHooked) {
+                    if (patch_ret0_at(reinterpret_cast<void*>(ih_addr), "isHooked.cgb.mprotect"))
+                        gPatchedIsHooked = true;
+                }
+                if (!gPatchedSuicide) {
+                    uintptr_t su_addr = bias + kSuicideOffset;
+                    if (patch_ret0_at(reinterpret_cast<void*>(su_addr), "suicide.cgb.mprotect"))
+                        gPatchedSuicide = true;
                 }
                 gInMprotectHook = false;
             } else {
@@ -2667,20 +2661,18 @@ static void *ishooked_race_patcher(void *) {
         uint32_t insn = 0;
         if (safe_read_bytes(ih, &insn, sizeof(insn)) && looks_like_fn_prologue(insn)) {
             LOGI("race-patcher: CGB isHooked@0x%lx decrypted insn=0x%x, patching...", ih, insn);
-            // 设 gInMprotectHook = true，防止 patch_ret0_at → mprotect_rwx → mprotect
-            // → hooked_mprotect 再次尝试获取 gPatchMu → 自死锁。
+            // 注意：不能持 gPatchMu，否则 patch_ret0_at→mprotect_rwx→mprotect()
+            // 会进入 hooked_mprotect，该 hook 若也试图加 gPatchMu 则自死锁。
+            // 用 gInMprotectHook=true 阻止 patch 期间的 mprotect 触发 hook 逻辑。
             gInMprotectHook = true;
-            {
-                std::lock_guard<std::mutex> lk(gPatchMu);
-                if (!gPatchedIsHooked) {
-                    if (patch_ret0_at(reinterpret_cast<void*>(ih), "isHooked.cgb.race"))
-                        gPatchedIsHooked = true;
-                }
-                if (!gPatchedSuicide) {
-                    uintptr_t su = bias + kSuicideOffset;
-                    if (patch_ret0_at(reinterpret_cast<void*>(su), "suicide.cgb.race"))
-                        gPatchedSuicide = true;
-                }
+            if (!gPatchedIsHooked) {
+                if (patch_ret0_at(reinterpret_cast<void*>(ih), "isHooked.cgb.race"))
+                    gPatchedIsHooked = true;
+            }
+            if (!gPatchedSuicide) {
+                uintptr_t su = bias + kSuicideOffset;
+                if (patch_ret0_at(reinterpret_cast<void*>(su), "suicide.cgb.race"))
+                    gPatchedSuicide = true;
             }
             gInMprotectHook = false;
             LOGI("race-patcher: CGB done isHooked=%d suicide=%d",
