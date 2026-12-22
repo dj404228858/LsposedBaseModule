@@ -1,5 +1,6 @@
 package com.youzeng;
 
+import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.Looper;
 import android.os.Process;
@@ -8,18 +9,13 @@ import com.youzeng.hook.YouzengConfig;
 
 /**
  * 以 root 跑 {@code app_process}，直接改 LSPosed 的 modules_config.db。
- * 本机没有 {@code /data/adb/lspd/bin/cli}，CLI 脚本全部是空操作。
+ * 兼容两套库结构：
+ * 1) 旧库：modules.mid + scope.mid，modules 上可能有 enabled / automatic_add
+ * 2) LSPosed 2.x：modules 只有包名，启用状态在 modules_state，scope 直接用 module_pkg_name
  */
 public final class LsposedDbPatch {
     private static final String DB = "/data/adb/lspd/config/modules_config.db";
     private static final String MODULE = YouzengConfig.MODULE_PACKAGE;
-
-    /** Java serialization of Boolean.TRUE */
-    private static final byte[] JAVA_TRUE = hex(
-            "aced0005737200116a6176612e6c616e672e426f6f6c65616ecd207280d59cfaee0200015a000576616c7565787001");
-    /** Java serialization of Integer(-2) = CLI session timeout Disabled */
-    private static final byte[] JAVA_INT_DISABLED = hex(
-            "aced0005737200116a6176612e6c616e672e496e746567657212e2a0a4f781873802000149000576616c7565787200106a6176612e6c616e672e4e756d62657286ac951d0b94e08b0200007870fffffffe");
 
     private LsposedDbPatch() {
     }
@@ -29,45 +25,100 @@ public final class LsposedDbPatch {
         Looper.prepareMainLooper();
         SQLiteDatabase db = SQLiteDatabase.openDatabase(DB, null, SQLiteDatabase.OPEN_READWRITE);
         try {
-            // 不要 automatic_add=1：那会把所有新装 App 都勾进作用域。
-            db.execSQL("UPDATE modules SET automatic_add=0 WHERE module_pkg_name=?",
-                    new String[]{MODULE});
-            db.execSQL(
-                    "DELETE FROM scope WHERE app_pkg_name=? AND mid IN "
-                            + "(SELECT mid FROM modules WHERE module_pkg_name=?)",
-                    new String[]{"system", MODULE});
-            for (String pkg : YouzengConfig.autoAddScopePackages()) {
-                insertScope(db, pkg);
+            if (!moduleRegistered(db)) {
+                System.out.println("LsposedDbPatch skip: module not in db");
+                return;
             }
-            putConfig(db, "enable_cli", JAVA_TRUE);
-            putConfig(db, "cli_session_timeout", JAVA_INT_DISABLED);
+            if (hasTable(db, "modules_state")) {
+                patchV2(db);
+            } else {
+                patchV1(db);
+            }
             System.out.println("LsposedDbPatch ok");
         } finally {
             db.close();
         }
     }
 
-    private static void insertScope(SQLiteDatabase db, String pkg) {
-        db.execSQL(
-                "INSERT OR REPLACE INTO scope(mid, app_pkg_name, user_id) "
-                        + "SELECT mid, ?, 0 FROM modules WHERE module_pkg_name=?",
-                new String[]{pkg, MODULE});
-    }
-
-    private static void putConfig(SQLiteDatabase db, String key, byte[] data) {
-        // "group" 是 SQL 保留字，必须用反引号引起来，不能用 ContentValues
-        db.execSQL(
-                "INSERT OR REPLACE INTO configs(user_id, key, data, `group`, module_pkg_name)"
-                        + " VALUES (0, ?, ?, 'config', 'lspd')",
-                new Object[]{key, data});
-    }
-
-    private static byte[] hex(String s) {
-        int n = s.length();
-        byte[] out = new byte[n / 2];
-        for (int i = 0; i < n; i += 2) {
-            out[i / 2] = (byte) Integer.parseInt(s.substring(i, i + 2), 16);
+    /** 旧库：用 mid 关联 scope。 */
+    private static void patchV1(SQLiteDatabase db) {
+        if (hasColumn(db, "modules", "automatic_add")) {
+            db.execSQL("UPDATE modules SET automatic_add=0 WHERE module_pkg_name=?",
+                    new String[]{MODULE});
         }
-        return out;
+        if (hasColumn(db, "modules", "enabled")) {
+            db.execSQL("UPDATE modules SET enabled=1 WHERE module_pkg_name=?",
+                    new String[]{MODULE});
+        }
+        if (hasColumn(db, "scope", "mid")) {
+            db.execSQL(
+                    "DELETE FROM scope WHERE app_pkg_name=? AND mid IN "
+                            + "(SELECT mid FROM modules WHERE module_pkg_name=?)",
+                    new String[]{"system", MODULE});
+            for (String pkg : YouzengConfig.autoAddScopePackages()) {
+                db.execSQL(
+                        "INSERT OR REPLACE INTO scope(mid, app_pkg_name, user_id) "
+                                + "SELECT mid, ?, 0 FROM modules WHERE module_pkg_name=?",
+                        new String[]{pkg, MODULE});
+            }
+        }
+    }
+
+    /** LSPosed 2.x：启用写 modules_state，作用域写 module_pkg_name。 */
+    private static void patchV2(SQLiteDatabase db) {
+        db.execSQL(
+                "INSERT OR REPLACE INTO modules_state"
+                        + "(module_pkg_name, user_id, enabled, scope_request_blocked) "
+                        + "VALUES (?, 0, 1, 0)",
+                new String[]{MODULE});
+        db.execSQL(
+                "DELETE FROM scope WHERE module_pkg_name=? AND app_pkg_name=?",
+                new String[]{MODULE, "system"});
+        for (String pkg : YouzengConfig.autoAddScopePackages()) {
+            db.execSQL(
+                    "INSERT OR REPLACE INTO scope(module_pkg_name, app_pkg_name, user_id) "
+                            + "VALUES (?, ?, 0)",
+                    new String[]{MODULE, pkg});
+        }
+    }
+
+    private static boolean moduleRegistered(SQLiteDatabase db) {
+        Cursor c = db.rawQuery(
+                "SELECT 1 FROM modules WHERE module_pkg_name=? LIMIT 1",
+                new String[]{MODULE});
+        try {
+            return c.moveToFirst();
+        } finally {
+            c.close();
+        }
+    }
+
+    private static boolean hasTable(SQLiteDatabase db, String table) {
+        Cursor c = db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                new String[]{table});
+        try {
+            return c.moveToFirst();
+        } finally {
+            c.close();
+        }
+    }
+
+    private static boolean hasColumn(SQLiteDatabase db, String table, String column) {
+        Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null);
+        try {
+            int nameIdx = c.getColumnIndex("name");
+            if (nameIdx < 0) {
+                return false;
+            }
+            while (c.moveToNext()) {
+                if (column.equalsIgnoreCase(c.getString(nameIdx))) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            c.close();
+        }
     }
 }

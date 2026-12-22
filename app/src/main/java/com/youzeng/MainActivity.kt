@@ -28,7 +28,7 @@ import com.youzeng.ui.theme.YouzengTheme
 class MainActivity : ComponentActivity() {
     private val rootStatus = mutableStateOf("界面就绪后将申请 Root 权限…")
     private val rootGranted = mutableStateOf(false)
-    private var suStarted = false
+    private var suRequesting = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,6 +128,51 @@ class MainActivity : ComponentActivity() {
                         if (logHint.isNotEmpty()) {
                             Text(logHint)
                         }
+                        val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+                        val localVersionName = pkgInfo.versionName ?: ""
+                        val localVersionCode = if (android.os.Build.VERSION.SDK_INT >= 28) {
+                            pkgInfo.longVersionCode.toInt()
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pkgInfo.versionCode
+                        }
+                        var updating by remember { mutableStateOf(false) }
+                        var updateHint by remember { mutableStateOf("") }
+                        Text("当前版本 $localVersionName（$localVersionCode）。点自动更新后，如服务器有更高版本会直接下载并安装。")
+                        Button(
+                            onClick = {
+                                if (!suOk) {
+                                    updateHint = "请先授权 Root，再点自动更新。"
+                                    requestRoot(force = true)
+                                    return@Button
+                                }
+                                updating = true
+                                updateHint = "正在检查新版本…"
+                                YouzengPluginUpdater.checkAndUpdate(
+                                    this@MainActivity,
+                                    suOk,
+                                    object : YouzengPluginUpdater.Callback {
+                                        override fun onProgress(message: String) {
+                                            runOnUiThread { updateHint = message }
+                                        }
+
+                                        override fun onDone(ok: Boolean, message: String) {
+                                            runOnUiThread {
+                                                updating = false
+                                                updateHint = message
+                                            }
+                                        }
+                                    }
+                                )
+                            },
+                            enabled = !updating,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (updating) "正在更新…" else "自动更新")
+                        }
+                        if (updateHint.isNotEmpty()) {
+                            Text(updateHint)
+                        }
                     }
                 }
             }
@@ -136,23 +181,32 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        // 从 KernelSU 授权页回来时窗口会重新获得焦点。上次失败后必须再申请一次，不能要求用户重启插件。
+        if (hasFocus && !rootGranted.value && !suRequesting) {
             requestRoot(force = false)
         }
     }
 
     private fun requestRoot(force: Boolean) {
-        if (!force && suStarted) {
+        if (suRequesting) {
             return
         }
-        suStarted = true
-        rootGranted.value = false
-        rootStatus.value = "正在申请 Root 权限，请在 Magisk / KernelSU 弹窗中点允许。"
-        LsposedScopeCli.requestSuThenApply(this, force) { granted, message ->
+        if (!force && rootGranted.value) {
+            return
+        }
+        suRequesting = true
+        if (!rootGranted.value) {
+            rootStatus.value = "正在申请 Root 权限，请在 Magisk 弹窗中点允许；KernelSU 请到超级用户里打开 uu168。"
+        }
+        val started = LsposedScopeCli.requestSuThenApply(this, force) { granted, message ->
             runOnUiThread {
+                suRequesting = false
                 rootGranted.value = granted
                 rootStatus.value = message
             }
+        }
+        if (!started) {
+            suRequesting = false
         }
     }
 }

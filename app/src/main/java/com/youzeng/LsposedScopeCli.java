@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 启动时先向 Magisk / KernelSU 申请 su，成功后再用 LSPosed_mod CLI 勾选推荐作用域。
+ * 启动时先向 Magisk / KernelSU 申请 su，成功后再改 LSPosed 数据库勾选推荐作用域。
  */
 public final class LsposedScopeCli {
     public interface ResultCallback {
@@ -28,7 +28,7 @@ public final class LsposedScopeCli {
     }
 
     private static final String TAG = "youzeng-scope";
-    private static final String CLI = "/data/adb/lspd/bin/cli";
+    private static final String PATCH_CLASS = "com.youzeng.LsposedDbPatch";
     private static final String WATCHER_NAME = "youzeng-lsposed-scope.sh";
     private static final String WATCHER_DST = "/data/adb/service.d/" + WATCHER_NAME;
     private static final String PREFS = "youzeng_root";
@@ -64,22 +64,23 @@ public final class LsposedScopeCli {
     /**
      * 必须在 Activity 已获得窗口焦点后调用，Magisk 才会弹出「超级用户请求」而不是后台静默拒绝。
      */
-    public static void requestSuThenApply(Context context, ResultCallback callback) {
-        requestSuThenApply(context, false, callback);
+    public static boolean requestSuThenApply(Context context, ResultCallback callback) {
+        return requestSuThenApply(context, false, callback);
     }
 
-    public static void requestSuThenApply(Context context, boolean force, ResultCallback callback) {
+    public static boolean requestSuThenApply(Context context, boolean force, ResultCallback callback) {
         if (!SU_IN_FLIGHT.compareAndSet(false, true)) {
-            return;
+            return false;
         }
         final Context app = context.getApplicationContext();
         IO.execute(() -> {
             try {
-                notify(callback, false, "正在申请 Root 权限，请在 Magisk / KernelSU 弹窗中点允许。");
+                notify(callback, false,
+                        "正在申请 Root 权限，请在 Magisk 弹窗中点允许；KernelSU 请到超级用户里打开 uu168。");
                 if (!requestSu()) {
                     saveSuGranted(app, false);
                     notify(callback, false,
-                            "未获得 Root。请点允许，或到 Magisk / KernelSU 超级用户里给 uu168 永久授权后再点重试。");
+                            "未获得 Root。请到 Magisk / KernelSU 超级用户里给 uu168 授权，然后回到本页即可，不用重启。");
                     return;
                 }
                 saveSuGranted(app, true);
@@ -90,6 +91,7 @@ public final class LsposedScopeCli {
                 SU_IN_FLIGHT.set(false);
             }
         });
+        return true;
     }
 
     /**
@@ -150,7 +152,7 @@ public final class LsposedScopeCli {
         }
         IO.execute(() -> {
             ensureWatcherInstalled(app);
-            appendPackageUntilConfirmed(packageName);
+            appendPackageUntilConfirmed(app, packageName);
         });
     }
 
@@ -173,87 +175,38 @@ public final class LsposedScopeCli {
             return;
         }
         ensureWatcherInstalled(app);
-        patchLsposedDb(app);
-        installCliWrapper(app);
-        if (applyRecommendedScope()) {
+        boolean patched = patchLsposedDb(app);
+        if (patched) {
             LAST_APPLY_AT.set(now);
         }
         for (String pkg : YouzengConfig.autoAddScopePackages()) {
-            appendPackageUntilConfirmed(pkg);
+            appendPackageUntilConfirmed(app, pkg);
         }
     }
 
     /**
-     * 打开交互式 {@code su} 会话，让 Magisk/KernelSU 弹出授权框。
-     * 已永久授权时会立刻成功，不会再弹窗。
+     * 用 {@code su -c id} 申请 Root。
+     * Magisk 会弹授权框；KernelSU 已授权时立刻返回 uid=0，未授权时马上失败，不会把请求挂死。
+     * 用户去 KernelSU 打开授权后，回到插件页会再申请一次，不必重启。
      */
     private static boolean requestSu() {
-        Process process = null;
-        try {
-            process = new ProcessBuilder("su")
-                    .redirectErrorStream(true)
-                    .start();
-            final Process running = process;
-            Thread gobbler = new Thread(() -> drain(running.getInputStream()), "youzeng-su-out");
-            gobbler.setDaemon(true);
-            gobbler.start();
-            try (OutputStream os = process.getOutputStream()) {
-                os.write("id\nexit\n".getBytes(StandardCharsets.UTF_8));
-                os.flush();
-            }
-            boolean finished;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                finished = process.waitFor(SU_PROMPT_TIMEOUT_SEC, TimeUnit.SECONDS);
-                if (!finished) {
-                    Log.w(TAG, "su prompt timed out");
-                    process.destroy();
-                    return false;
-                }
-                return process.exitValue() == 0;
-            }
-            return process.waitFor() == 0;
-        } catch (Exception e) {
-            Log.w(TAG, "request su failed", e);
-            return false;
-        } finally {
-            if (process != null) {
-                process.destroy();
-            }
-        }
-    }
-
-    private static boolean applyRecommendedScope() {
-        StringBuilder scopes = new StringBuilder();
-        for (String pkg : YouzengConfig.recommendedScopePackages()) {
-            if (scopes.length() > 0) {
-                scopes.append(' ');
-            }
-            scopes.append(pkg).append("/0");
-        }
-        String module = YouzengConfig.MODULE_PACKAGE;
-        // -s 覆盖整份作用域，避免旧的 system/0 被 -a 追加留下。
-        String cmd = CLI + " scope set -s " + module + " " + module + "/0 " + scopes
-                + " && " + CLI + " modules set -e " + module;
-        int code = su(cmd);
-        Log.i(TAG, "cli apply scope exit=" + code + " cmd=" + cmd);
-        return code == 0;
+        String out = suCommand("id", SU_PROMPT_TIMEOUT_SEC);
+        boolean ok = out.contains("uid=0");
+        Log.i(TAG, "requestSu ok=" + ok + " out=" + out.trim());
+        return ok;
     }
 
     /**
-     * 不加 {@code -i}：包刚装上时 LSPosed 缓存可能还没有它，忽略会让 CLI 直接成功但没写入作用域。
+     * LSPosed 2.x 没有旧的 {@code cli scope} 命令。作用域只通过改 modules_config.db 写入。
      */
-    private static boolean appendPackageUntilConfirmed(String packageName) {
+    private static boolean appendPackageUntilConfirmed(Context app, String packageName) {
         if (!packageInstalled(packageName)) {
             Log.i(TAG, "skip append, not installed: " + packageName);
             return false;
         }
-        String module = YouzengConfig.MODULE_PACKAGE;
-        String arg = packageName + "/0";
-        String append = CLI + " scope set -a " + module + " " + arg;
-        String ls = CLI + " scope ls " + module;
-        for (int i = 0; i < 15; i++) {
+        for (int i = 0; i < 5; i++) {
             try {
-                Thread.sleep(i == 0 ? 1500 : 1000);
+                Thread.sleep(i == 0 ? 800 : 1000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -261,10 +214,8 @@ public final class LsposedScopeCli {
             if (!packageInstalled(packageName)) {
                 return false;
             }
-            int code = su(append);
-            String listed = suOutput(ls);
-            Log.i(TAG, "append " + packageName + " try=" + i + " exit=" + code + " ls=" + listed.replace('\n', ' '));
-            if (listed.contains(packageName + "/")) {
+            if (patchLsposedDb(app)) {
+                Log.i(TAG, "append " + packageName + " try=" + i + " db patch ok");
                 return true;
             }
         }
@@ -273,39 +224,17 @@ public final class LsposedScopeCli {
     }
 
     private static boolean packageInstalled(String packageName) {
-        String out = suOutput("cmd package path " + packageName);
+        String out = suOutput("cmd package path " + packageName, 8L);
         return out.contains("package:");
     }
 
-    private static void patchLsposedDb(Context context) {
+    private static boolean patchLsposedDb(Context context) {
         String apk = context.getPackageCodePath();
-        int code = su("CLASSPATH='" + apk + "' /system/bin/app_process /system/bin "
-                + LsposedDbPatch.class.getName());
-        Log.i(TAG, "LsposedDbPatch exit=" + code);
-    }
-
-    private static void installCliWrapper(Context context) {
-        String script = ""
-                + "#!/system/bin/sh\n"
-                + "DIR=/data/adb/modules/zygisk_lsposed\n"
-                + "[ -f \"$DIR/daemon.apk\" ] || DIR=/debug_ramdisk/.magisk/modules/zygisk_lsposed\n"
-                + "APK=\"$DIR/daemon.apk\"\n"
-                + "[ -f \"$APK\" ] || { echo 'daemon.apk not found' >&2; exit 1; }\n"
-                + "export CLASSPATH=\"$APK\"\n"
-                + "exec /system/bin/app_process -Djava.class.path=\"$APK\" /system/bin "
-                + "--nice-name=lsp-cli:264ba8aa-3ef0-4b28-a8eb-fda38cbed445 "
-                + "org.lsposed.lspd.cli.Main \"$@\"\n";
-        File local = new File(context.getFilesDir(), "lsposed-cli.sh");
-        try {
-            try (OutputStream os = new FileOutputStream(local)) {
-                os.write(script.getBytes(StandardCharsets.UTF_8));
-            }
-            su("mkdir -p /data/adb/lspd/bin"
-                    + " && cp '" + local.getAbsolutePath() + "' /data/adb/lspd/bin/cli"
-                    + " && chmod 755 /data/adb/lspd/bin/cli");
-        } catch (Exception e) {
-            Log.w(TAG, "install cli wrapper failed", e);
-        }
+        String out = suCommand("CLASSPATH='" + apk + "' /system/bin/app_process /system/bin "
+                + LsposedDbPatch.class.getName(), 15L);
+        boolean ok = out.contains("LsposedDbPatch ok");
+        Log.i(TAG, "LsposedDbPatch ok=" + ok + " out=" + out.replace('\n', ' '));
+        return ok;
     }
 
     private static void ensureWatcherInstalled(Context context) {
@@ -334,7 +263,7 @@ public final class LsposedScopeCli {
         String script = ""
                 + "#!/system/bin/sh\n"
                 + "MOD='" + YouzengConfig.MODULE_PACKAGE + "'\n"
-                + "CLI='" + CLI + "'\n"
+                + "PATCH='" + PATCH_CLASS + "'\n"
                 + "WATCHED='" + watchedPkgs + "'\n"
                 + "PIDFILE=/data/adb/youzeng-lsposed-scope.pid\n"
                 + "LOG=/data/adb/youzeng-lsposed-scope.log\n"
@@ -342,15 +271,18 @@ public final class LsposedScopeCli {
                 + "mkdir -p \"$WASDIR\"\n"
                 + "pkg_path() { cmd package path \"$1\" 2>/dev/null; }\n"
                 + "pkg_on() { pkg_path \"$1\" | grep -q .; }\n"
-                + "scope_has() { \"$CLI\" scope ls \"$MOD\" 2>/dev/null | grep -q \"^$1/\"; }\n"
+                + "mod_apk() { pkg_path \"$MOD\" | head -n1 | sed 's/^package://'; }\n"
+                + "patch_db() {\n"
+                + "  APK=$(mod_apk)\n"
+                + "  [ -n \"$APK\" ] || return 1\n"
+                + "  CLASSPATH=\"$APK\" /system/bin/app_process /system/bin \"$PATCH\" >>\"$LOG\" 2>&1\n"
+                + "}\n"
                 + "append_until_ok() {\n"
                 + "  pkg=\"$1\"\n"
                 + "  i=0\n"
-                + "  while [ \"$i\" -lt 15 ]; do\n"
-                + "    [ -x \"$CLI\" ] || return 1\n"
+                + "  while [ \"$i\" -lt 5 ]; do\n"
                 + "    pkg_on \"$pkg\" || return 1\n"
-                + "    \"$CLI\" scope set -a \"$MOD\" \"$pkg/0\" >>\"$LOG\" 2>&1\n"
-                + "    if scope_has \"$pkg\"; then\n"
+                + "    if patch_db; then\n"
                 + "      echo \"$(date) scoped $pkg\" >>\"$LOG\"\n"
                 + "      return 0\n"
                 + "    fi\n"
@@ -375,7 +307,7 @@ public final class LsposedScopeCli {
                 + "trap '' HUP\n"
                 + "i=0\n"
                 + "while [ \"$i\" -lt 90 ]; do\n"
-                + "  [ \"$(getprop sys.boot_completed)\" = \"1\" ] && [ -x \"$CLI\" ] && break\n"
+                + "  [ \"$(getprop sys.boot_completed)\" = \"1\" ] && pkg_on \"$MOD\" && break\n"
                 + "  sleep 2\n"
                 + "  i=$((i+1))\n"
                 + "done\n"
@@ -387,7 +319,7 @@ public final class LsposedScopeCli {
                 + "done\n"
                 + "while true; do\n"
                 + "  sleep 2\n"
-                + "  [ -x \"$CLI\" ] || continue\n"
+                + "  pkg_on \"$MOD\" || continue\n"
                 + "  for p in $WATCHED; do\n"
                 + "    now=0\n"
                 + "    pkg_on \"$p\" && now=1\n"
@@ -412,6 +344,14 @@ public final class LsposedScopeCli {
                     .redirectErrorStream(true)
                     .start();
             drain(process.getInputStream());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (!process.waitFor(15L, TimeUnit.SECONDS)) {
+                    Log.w(TAG, "su timed out: " + command);
+                    process.destroyForcibly();
+                    return -1;
+                }
+                return process.exitValue();
+            }
             return process.waitFor();
         } catch (Exception e) {
             Log.w(TAG, "su failed: " + command, e);
