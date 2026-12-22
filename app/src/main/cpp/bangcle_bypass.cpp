@@ -2011,6 +2011,32 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             if (is_main && pc_in_art && gMainSuicideTries > 0 && try_complete_load_native_library(uc)) {
                 return;
             }
+            // ── 二次崩溃修复：Thread* null 导致 ART 函数（如 SetClassLoaderOverride）崩溃 ──
+            // 场景：DexHelper JNI_OnLoad 检测路径清零了 callee-saved 寄存器（x25 等），
+            //       第一次 SIGSEGV/SIGBUS 被恢复后，LoadNativeLibrary 继续执行，
+            //       但 Thread* 所在的寄存器/栈槽未被完整修复，调用 SetClassLoaderOverride
+            //       时 x0（this=Thread*）为 null。
+            // 策略①：直接跳到 LR（SetClassLoaderOverride 的调用点后一条指令），
+            //         跳过该调用；LoadNativeLibrary 仍能正常返回 true。
+            // 策略②（兜底）：用 tpidr_el0 修复 x0=Thread*，让函数继续执行。
+            if (is_main && pc_in_art && gMainSuicideTries > 0) {
+                uintptr_t lr = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+                // LR 应指向 LoadNativeLibrary 内部（也在 libart 范围内）
+                if (lr > 0x10000 && addr_in_libart(lr)) {
+                    LOGI("SecNeo second-crash: null-this in ART fn, skip to LR=0x%lx (pc_off=0x%lx)",
+                         lr, poff);
+                    uc->uc_mcontext.pc = lr;
+                    return;
+                }
+                // LR 不在 libart（罕见），改用 tpidr_el0 修复 x0
+                uintptr_t tls = 0;
+                asm volatile("mrs %0, tpidr_el0" : "=r"(tls));
+                if (tls > 0x10000 && uc->uc_mcontext.regs[0] == 0) {
+                    LOGI("SecNeo second-crash: x0=0→tls=0x%lx (pc_off=0x%lx)", tls, poff);
+                    uc->uc_mcontext.regs[0] = tls;
+                    return;
+                }
+            }
             // SecNeo null-deref: PC 在合法代码（如 vdex H.load）中，fault 是小地址/NULL
             // 不是 ART 内部崩溃 → 像 DexHelper 自毁一样尝试 LR 恢复
             if (!pc_in_art) {
