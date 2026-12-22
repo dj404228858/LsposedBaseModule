@@ -912,6 +912,16 @@ static bool safe_read_bytes(uintptr_t addr, void *buf, size_t len) {
     return n == static_cast<ssize_t>(len);
 }
 
+// 用 process_vm_writev 写自身内存：不会因只读/未映射页触发 SIGSEGV，适合在信号处理器里用。
+static bool safe_write_bytes(uintptr_t addr, const void *buf, size_t len) {
+    if (addr < 0x10000 || len == 0) return false;
+    struct iovec local_iov {const_cast<void *>(buf), len};
+    struct iovec remote_iov {reinterpret_cast<void *>(addr), len};
+    ssize_t n = syscall(__NR_process_vm_writev, syscall(SYS_getpid),
+                        &local_iov, 1, &remote_iov, 1, 0);
+    return n == static_cast<ssize_t>(len);
+}
+
 static bool looks_like_return_addr(uintptr_t addr) {
     if (addr < 0x10000 || (addr & 3) != 0) return false;
     uint32_t prev = 0;
@@ -1301,7 +1311,66 @@ static void refill_jni_onload_regs(ucontext_t *uc, uintptr_t lr, uintptr_t sp, u
     asm volatile("mrs %0, tpidr_el0" : "=r"(tls));
     if (tls > 0x10000) {
         uc->uc_mcontext.regs[23] = tls;
-        uc->uc_mcontext.regs[25] = tls;  // x25=Thread* for LoadNativeLibrary
+        uc->uc_mcontext.regs[25] = tls;  // x25=Thread* for LoadNativeLibrary（旧版本）
+    }
+
+    // ---- 版本无关地修正 LoadNativeLibrary 返回后那次 self->SetClassLoaderOverride(old) ----
+    // 不同 libart/机型里 self(=Thread*) 的落点不固定（某个 callee-saved 寄存器 or 栈槽），
+    // 写死 x23/x25 在新机型（如 mondrian Android15）上无效，导致第二次调用时 x0=null → SIGSEGV。
+    // 这里从 resume 点(lr)向前线性扫到第一条 bl/blr（即 SetClassLoaderOverride 调用），
+    // 回看该调用前 x0 的装配指令，把 self 的真实来源置为 tpidr_el0。
+    if (tls > 0x10000) {
+        uintptr_t call_at = 0;
+        uintptr_t scan = lr;
+        for (int i = 0; i < 48; ++i, scan += 4) {
+            uint32_t ins = 0;
+            if (!safe_read_bytes(scan, &ins, sizeof(ins))) break;
+            if ((ins & 0xFC000000u) == 0x94000000u ||     // bl
+                (ins & 0xFFFFFC1Fu) == 0xD63F0000u) {     // blr
+                call_at = scan;
+                break;
+            }
+        }
+        int self_mode = 0;   // 0=未识别 1=寄存器 2=栈槽
+        int self_reg = -1;
+        uintptr_t self_slot = 0;
+        if (call_at != 0) {
+            for (int b = 4; b <= 0x40; b += 4) {
+                uint32_t p = 0;
+                if (!safe_read_bytes(call_at - static_cast<uintptr_t>(b), &p, sizeof(p))) break;
+                int rt = 0, rn = 0, off = 0;
+                // mov x0, xN  (orr x0, xzr, xN)
+                if ((p & 0xFFE0FFFFu) == 0xAA0003E0u) {
+                    int rm = static_cast<int>((p >> 16) & 0x1F);
+                    if (rm != 31) { self_reg = rm; self_mode = 1; }
+                    break;
+                }
+                // ldr x0, [xN, #uoff]
+                if (decode_ldr_uoff(p, &rt, &rn, &off) && rt == 0) {
+                    uintptr_t base = (rn == 31) ? sp : (rn == 29) ? fp
+                                   : static_cast<uintptr_t>(uc->uc_mcontext.regs[rn]);
+                    self_slot = base + static_cast<uintptr_t>(off);
+                    self_mode = 2;
+                    break;
+                }
+                // ldur x0, [xN, #simm]
+                if (decode_ldur64(p, &rt, &rn, &off) && rt == 0) {
+                    uintptr_t base = (rn == 31) ? sp : (rn == 29) ? fp
+                                   : static_cast<uintptr_t>(uc->uc_mcontext.regs[rn]);
+                    self_slot = static_cast<uintptr_t>(static_cast<intptr_t>(base) + off);
+                    self_mode = 2;
+                    break;
+                }
+            }
+        }
+        if (self_mode == 1 && self_reg >= 0) {
+            uc->uc_mcontext.regs[self_reg] = tls;
+        } else if (self_mode == 2 && self_slot > 0x10000) {
+            safe_write_bytes(self_slot, &tls, sizeof(tls));
+        }
+        LOGI("refill: self fix mode=%d reg=%d slot=0x%lx call=0x%lx tls=0x%lx",
+             self_mode, self_reg, static_cast<unsigned long>(self_slot),
+             static_cast<unsigned long>(call_at), static_cast<unsigned long>(tls));
     }
 }
 
