@@ -1648,6 +1648,9 @@ static bool try_return_from_jni_onload(ucontext_t *uc) {
     uc->uc_mcontext.sp = sp;
     uc->uc_mcontext.regs[30] = site;
     uc->uc_mcontext.regs[0] = 0x10006;
+    // DexHelper 的 JNI_OnLoad 被中断，gDexLoading 需要在这里释放，
+    // 否则 hook_pthread_create 包裹的工人线程永久阻塞 → ANR。
+    gDexLoading.store(false, std::memory_order_release);
     LOGI("jni_onload abi return: lr=0x%lx sp=0x%lx fp=0x%lx x20=0x%llx x24=0x%llx",
          site, sp, fp,
          static_cast<unsigned long long>(uc->uc_mcontext.regs[20]),
@@ -2376,16 +2379,23 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
             if (proc_is_cgb()) {
                 // 广发银行（CGB）DexHelper：0x32780 是合法的 isHooked 函数入口。
                 // 解密完成后 mprotect PROT_EXEC 触发此 hook，此时正是 patch 的最佳时机。
-                std::lock_guard<std::mutex> lk(gPatchMu);
-                if (!gPatchedIsHooked) {
-                    if (patch_ret0_at(reinterpret_cast<void*>(ih_addr), "isHooked.cgb.mprotect"))
-                        gPatchedIsHooked = true;
+                // 注意：patch_ret0_at 内部调用 mprotect_rwx → mprotect，
+                //       必须先设 gInMprotectHook = true，否则递归进 hooked_mprotect 再次
+                //       尝试获取 gPatchMu → 自死锁。
+                gInMprotectHook = true;
+                {
+                    std::lock_guard<std::mutex> lk(gPatchMu);
+                    if (!gPatchedIsHooked) {
+                        if (patch_ret0_at(reinterpret_cast<void*>(ih_addr), "isHooked.cgb.mprotect"))
+                            gPatchedIsHooked = true;
+                    }
+                    if (!gPatchedSuicide) {
+                        uintptr_t su_addr = bias + kSuicideOffset;
+                        if (patch_ret0_at(reinterpret_cast<void*>(su_addr), "suicide.cgb.mprotect"))
+                            gPatchedSuicide = true;
+                    }
                 }
-                if (!gPatchedSuicide) {
-                    uintptr_t su_addr = bias + kSuicideOffset;
-                    if (patch_ret0_at(reinterpret_cast<void*>(su_addr), "suicide.cgb.mprotect"))
-                        gPatchedSuicide = true;
-                }
+                gInMprotectHook = false;
             } else {
                 // 工商等其它行：0x32780 落在函数中部，改 ret0 会让 JNI_OnLoad 中途返回，
                 // ART 随后在 "Bad JNI version" 里对野指针 memcpy（启动闪退）。
@@ -2657,16 +2667,22 @@ static void *ishooked_race_patcher(void *) {
         uint32_t insn = 0;
         if (safe_read_bytes(ih, &insn, sizeof(insn)) && looks_like_fn_prologue(insn)) {
             LOGI("race-patcher: CGB isHooked@0x%lx decrypted insn=0x%x, patching...", ih, insn);
-            std::lock_guard<std::mutex> lk(gPatchMu);
-            if (!gPatchedIsHooked) {
-                if (patch_ret0_at(reinterpret_cast<void*>(ih), "isHooked.cgb.race"))
-                    gPatchedIsHooked = true;
+            // 设 gInMprotectHook = true，防止 patch_ret0_at → mprotect_rwx → mprotect
+            // → hooked_mprotect 再次尝试获取 gPatchMu → 自死锁。
+            gInMprotectHook = true;
+            {
+                std::lock_guard<std::mutex> lk(gPatchMu);
+                if (!gPatchedIsHooked) {
+                    if (patch_ret0_at(reinterpret_cast<void*>(ih), "isHooked.cgb.race"))
+                        gPatchedIsHooked = true;
+                }
+                if (!gPatchedSuicide) {
+                    uintptr_t su = bias + kSuicideOffset;
+                    if (patch_ret0_at(reinterpret_cast<void*>(su), "suicide.cgb.race"))
+                        gPatchedSuicide = true;
+                }
             }
-            if (!gPatchedSuicide) {
-                uintptr_t su = bias + kSuicideOffset;
-                if (patch_ret0_at(reinterpret_cast<void*>(su), "suicide.cgb.race"))
-                    gPatchedSuicide = true;
-            }
+            gInMprotectHook = false;
             LOGI("race-patcher: CGB done isHooked=%d suicide=%d",
                  (int)gPatchedIsHooked, (int)gPatchedSuicide);
             return nullptr;
