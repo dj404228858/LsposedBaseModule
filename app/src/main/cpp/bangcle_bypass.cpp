@@ -1315,27 +1315,51 @@ static void refill_jni_onload_regs(ucontext_t *uc, uintptr_t lr, uintptr_t sp, u
     }
 
     // ---- 版本无关地修正 LoadNativeLibrary 返回后那次 self->SetClassLoaderOverride(old) ----
-    // 不同 libart/机型里 self(=Thread*) 的落点不固定（某个 callee-saved 寄存器 or 栈槽），
-    // 写死 x23/x25 在新机型（如 mondrian Android15）上无效，导致第二次调用时 x0=null → SIGSEGV。
-    // 这里从 resume 点(lr)向前线性扫到第一条 bl/blr（即 SetClassLoaderOverride 调用），
-    // 回看该调用前 x0 的装配指令，把 self 的真实来源置为 tpidr_el0。
+    // 不同 libart/机型里 self(=Thread*) 的落点不固定（某个 callee-saved 寄存器 or 栈槽）。
+    // 从 resume 点(lr)前向扫，找目标是 SetClassLoaderOverride 的那条 bl（不是任意第一个 bl）：
+    //   - 对每个 bl 解码目标地址，只有 target 落在 gLibartBiasCache+[0x890000,0x8A0000) 才采用
+    //     （SetClassLoaderOverride 位于 liart+0x896340，同一 liart 版本固定）。
+    //   - 找不到直接 bl 时用最后扫到的 blr 兜底。
+    // 确认 call_at 后，回看最多 0x40 字节找 x0 的装配：mov x0,xN / ldr x0,[...] / ldur x0,[...]。
     if (tls > 0x10000) {
         uintptr_t call_at = 0;
+        uintptr_t fallback_blr = 0;
         uintptr_t scan = lr;
-        for (int i = 0; i < 48; ++i, scan += 4) {
+        for (int i = 0; i < 64; ++i, scan += 4) {
             uint32_t ins = 0;
             if (!safe_read_bytes(scan, &ins, sizeof(ins))) break;
-            if ((ins & 0xFC000000u) == 0x94000000u ||     // bl
-                (ins & 0xFFFFFC1Fu) == 0xD63F0000u) {     // blr
-                call_at = scan;
-                break;
+            if ((ins & 0xFC000000u) == 0x94000000u) {  // bl
+                // 解码 bl 目标地址
+                int64_t off26 = static_cast<int64_t>(ins & 0x03FFFFFFu);
+                if (off26 & (1LL << 25)) off26 -= (1LL << 26);
+                uintptr_t target = scan + static_cast<uintptr_t>(off26 << 2);
+                // SetClassLoaderOverride 在 liart+[0x890000,0x8A0000) 区间内
+                if (gLibartBiasCache != 0 &&
+                    target >= gLibartBiasCache + 0x890000UL &&
+                    target <  gLibartBiasCache + 0x8A0000UL) {
+                    call_at = scan;
+                    LOGI("refill: found SetClassLoaderOverride bl at 0x%lx target=0x%lx",
+                         static_cast<unsigned long>(scan),
+                         static_cast<unsigned long>(target));
+                    break;
+                }
+                // 不是目标，继续
+                continue;
+            }
+            if ((ins & 0xFFFFFC1Fu) == 0xD63F0000u) {  // blr（兜底）
+                fallback_blr = scan;
             }
         }
+        if (call_at == 0 && fallback_blr != 0) {
+            call_at = fallback_blr;
+            LOGI("refill: fallback blr at 0x%lx", static_cast<unsigned long>(call_at));
+        }
+
         int self_mode = 0;   // 0=未识别 1=寄存器 2=栈槽
         int self_reg = -1;
         uintptr_t self_slot = 0;
         if (call_at != 0) {
-            for (int b = 4; b <= 0x40; b += 4) {
+            for (int b = 4; b <= 0x60; b += 4) {
                 uint32_t p = 0;
                 if (!safe_read_bytes(call_at - static_cast<uintptr_t>(b), &p, sizeof(p))) break;
                 int rt = 0, rn = 0, off = 0;
@@ -1359,6 +1383,17 @@ static void refill_jni_onload_regs(ucontext_t *uc, uintptr_t lr, uintptr_t sp, u
                                    : static_cast<uintptr_t>(uc->uc_mcontext.regs[rn]);
                     self_slot = static_cast<uintptr_t>(static_cast<intptr_t>(base) + off);
                     self_mode = 2;
+                    break;
+                }
+                // ldr x0, [xN, xM]  (register offset load)
+                if ((p & 0xFFE0FC00u) == 0xF8606800u) {  // ldr x0, [xN, xM, lsl #3]
+                    rt = static_cast<int>(p & 0x1Fu);
+                    if (rt == 0) {
+                        rn = static_cast<int>((p >> 5) & 0x1Fu);
+                        int rm = static_cast<int>((p >> 16) & 0x1Fu);
+                        // 没法在信号处理器里安全评估，记录模式但不写
+                        LOGW("refill: ldr x0,[x%d,x%d] at -0x%x not handled", rn, rm, b);
+                    }
                     break;
                 }
             }
