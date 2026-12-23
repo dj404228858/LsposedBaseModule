@@ -668,6 +668,7 @@ static PthreadHook gPthreadHook;
 // 主进程继续运行。
 static struct sigaction gOldSigsegv;
 static struct sigaction gOldSigbus;
+static struct sigaction gOldSigill;
 
 // 进程类型缓存：-1=未知（zygote继承），0=非目标进程，1=目标进程
 // 在 handler 里首次调用时确定并缓存，避免重复读 cmdline。
@@ -709,6 +710,9 @@ static void check_and_cache_process_target() {
 }
 // 缓存 libart.so / DexHelper bias；signal handler 里不可调 dl_iterate_phdr
 static uintptr_t gLibartBiasCache    = 0;
+// DexHelper 自毁恢复时，从 LoadNativeLibrary 里扫到的 BLR+4（SetClassLoaderOverride 调用点后一条）
+// SIGILL 在 SetClassLoaderOverride 里失败时用此地址直接跳回 LoadNativeLibrary 继续执行
+static volatile uintptr_t gSetClassLoaderReturn = 0;
 static uintptr_t gSelfLo = 0;
 static uintptr_t gSelfHi = 0;
 static uintptr_t gQuickToInterp = 0;
@@ -884,7 +888,9 @@ static bool try_read_class_def_item_from_file(
 }
 
 static struct sigaction *old_action_for(int sig) {
-    return sig == SIGBUS ? &gOldSigbus : &gOldSigsegv;
+    if (sig == SIGBUS) return &gOldSigbus;
+    if (sig == SIGILL) return &gOldSigill;
+    return &gOldSigsegv;
 }
 
 static void forward_to_original(int sig, siginfo_t *info, void *uctx) {
@@ -1353,6 +1359,19 @@ static void refill_jni_onload_regs(ucontext_t *uc, uintptr_t lr, uintptr_t sp, u
         if (call_at == 0 && fallback_blr != 0) {
             call_at = fallback_blr;
             LOGI("refill: fallback blr at 0x%lx", static_cast<unsigned long>(call_at));
+        }
+        // 保存 LoadNativeLibrary 侧的 BLR+4 作为 SetClassLoaderOverride 失败时的回跳地址
+        // 只保存落在 LoadNativeLibrary 范围 (libart+[0x600000,0x700000)) 的地址，
+        // 防止被 SetClassLoaderOverride 内部 BLR（libart+0x896xxx）覆盖
+        {
+            uintptr_t ab2 = gLibartBiasCache;
+            if (call_at != 0 && ab2 != 0 &&
+                call_at >= ab2 + 0x600000UL && call_at < ab2 + 0x700000UL) {
+                gSetClassLoaderReturn = call_at + 4;
+                LOGI("refill: saved SCO-return=0x%lx (blr=0x%lx)",
+                     static_cast<unsigned long>(gSetClassLoaderReturn),
+                     static_cast<unsigned long>(call_at));
+            }
         }
 
         int self_mode = 0;   // 0=未识别 1=寄存器 2=栈槽
@@ -1851,6 +1870,57 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         }
     }
 
+    // ─── SIGILL：通常是 SetClassLoaderOverride 里 AUTIASP 因 PAC 验证失败引起 ───
+    // DexHelper 自毁后恢复执行时，SetClassLoaderOverride 保存在栈上的 LR 被清零，
+    // 导致 AUTIASP 验证失败（ILL_ILLOPN）。此时跳回 LoadNativeLibrary 侧保存的地址即可。
+    if (sig == SIGILL) {
+        uintptr_t ab_ill = gLibartBiasCache;
+        if (is_main && ab_ill != 0 && gMainSuicideTries > 0 && gSetClassLoaderReturn != 0) {
+            // SetClassLoaderOverride 范围：liart+[0x896340, 0x8963A0)
+            bool in_sco = (pc >= ab_ill + 0x896340UL && pc < ab_ill + 0x8963A0UL);
+            if (in_sco) {
+                uintptr_t ret = gSetClassLoaderReturn;
+                uintptr_t poff_sco = pc - ab_ill;
+
+                // AUTIASP (+84) 时 LDP X29,X30,[SP],#32 已运行（SCO+80），SP 已恢复；
+                // 比 +84 早时 LDP 还未运行，SCO 帧还在，需要加 32。
+                if (poff_sco < 0x896394UL - 0x896340UL) {
+                    uc->uc_mcontext.sp = uc->uc_mcontext.sp + 32;
+                }
+                // 此时 uc->sp == LNL 局部 SP（SUB SP,SP,#0x130 之后）
+                uintptr_t lnl_sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+
+                // ── 恢复 LNL 被 DexHelper 清零的帧寄存器 ──────────────────────
+                // LNL+32: ADD X29, SP, #0xD0  → fp = SP + 0xD0
+                uc->uc_mcontext.regs[29] = lnl_sp + 0xD0UL;
+
+                // LNL+36: MRS X22, TPIDR_EL0  → x22 = 线程 TLS 指针
+                uintptr_t tls_ill = 0;
+                asm volatile("mrs %0, tpidr_el0" : "=r"(tls_ill));
+                if (tls_ill) {
+                    uc->uc_mcontext.regs[22] = tls_ill;
+
+                    // LNL+68: STUR X8,[X29,#-16]  → canary 存在 [SP+0xC0]
+                    // 验证失败原因：DexHelper 清零了该槽位 → SIGABRT (stack_chk_fail)
+                    uintptr_t canary_slot = lnl_sp + 0xC0UL;
+                    uint64_t canary_val = 0;
+                    if (safe_read_bytes(tls_ill + 0x28, &canary_val, 8) && canary_val) {
+                        *reinterpret_cast<volatile uint64_t *>(canary_slot) = canary_val;
+                        LOGI("SecNeo SIGILL: restored x29=0x%lx x22=0x%lx canary=0x%lx at [sp+0xC0]=0x%lx",
+                             lnl_sp + 0xD0UL, tls_ill, canary_val, canary_slot);
+                    }
+                }
+
+                LOGI("SecNeo SIGILL in SCO: jump to ret=0x%lx (pc_off=0x%lx)",
+                     ret, poff_sco);
+                uc->uc_mcontext.pc = ret;
+                return;
+            }
+        }
+        forward_to_original(sig, info, uctx);
+        return;
+    }
+
     // 建行：JNI_OnLoad 检测到完整 bypass 后 BR 到未对齐地址，信号是 SIGBUS 不是 SIGSEGV。
     if (sig == SIGBUS && info->si_code == BUS_ADRALN &&
         fault_addr == pc && fault_addr > 0x10000U && (pc & 3u) != 0) {
@@ -2021,14 +2091,19 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             // 策略②（兜底）：用 tpidr_el0 修复 x0=Thread*，让函数继续执行。
             if (is_main && pc_in_art && gMainSuicideTries > 0) {
                 uintptr_t lr = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
-                // LR 应指向 LoadNativeLibrary 内部（也在 libart 范围内）
-                if (lr > 0x10000 && addr_in_libart(lr)) {
+                // LR 应指向 LoadNativeLibrary 内部（也在 libart 范围内），
+                // 但不能落在 SetClassLoaderOverride 自身内（会死循环）。
+                uintptr_t ab2 = gLibartBiasCache;
+                bool lr_in_sco = (ab2 != 0 && lr >= ab2 + 0x896340UL && lr < ab2 + 0x8963A0UL);
+                if (lr > 0x10000 && addr_in_libart(lr) && !lr_in_sco) {
                     LOGI("SecNeo second-crash: null-this in ART fn, skip to LR=0x%lx (pc_off=0x%lx)",
                          lr, poff);
                     uc->uc_mcontext.pc = lr;
                     return;
                 }
-                // LR 不在 libart（罕见），改用 tpidr_el0 修复 x0
+                // LR 不在 libart 或落在 SCO 内（PAC 签名后无法直接跳），
+                // 用 tpidr_el0 修复 x0=Thread*，让函数继续；
+                // 若后续 AUTIASP 失败由 SIGILL 处理器跳到 gSetClassLoaderReturn。
                 uintptr_t tls = 0;
                 asm volatile("mrs %0, tpidr_el0" : "=r"(tls));
                 if (tls > 0x10000 && uc->uc_mcontext.regs[0] == 0) {
@@ -2408,6 +2483,10 @@ static bool install_sigsegv_handler() {
     if (sigaction(SIGBUS, &sa, &gOldSigbus) != 0) {
         LOGW("failed to install SIGBUS handler: %s", strerror(errno));
         return false;
+    }
+    if (sigaction(SIGILL, &sa, &gOldSigill) != 0) {
+        LOGW("failed to install SIGILL handler: %s", strerror(errno));
+        // SIGILL 是可选的，失败不阻止整体安装
     }
     gSigInstalled = true;
     LOGI("installed DexHelper suicide SIGSEGV/SIGBUS handler");
