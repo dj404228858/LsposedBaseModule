@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -21,6 +22,7 @@
 #include <android/log.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -754,6 +756,7 @@ static thread_local int gArtSkipCount = 0;
 // AUTIASP 在 DexHelper fgets 链里触发时的上下文快照（供 SIGSEGV handler 兜底）
 static volatile bool gAutiaspFiredInDH = false;   // AUTIASP 在 DexHelper maps scan 触发
 static volatile uintptr_t gAutiaspSP   = 0;       // __sread epilogue 时的 SP
+static volatile int gDhProbeForwardCount = 0;     // SIGSEGV probe 已转发次数（允许多轮转发）
 // 是否为子进程（:push / :tools 等）；子进程主线程自毁直接 exit_group，不尝试恢复
 static bool gIsSubProcess = false;
 
@@ -2034,11 +2037,8 @@ static void* dh_hooked_malloc(size_t size) {
 #if defined(__aarch64__)
     asm volatile("mov %0, x30" : "=r"(caller));
 #endif
-    uintptr_t dh = gDexHelperBiasCache;
-    if (dh && caller >= dh && caller < dh + 0x200000UL)
-        LOGI("DH malloc(size=%zu) caller=DH+0x%lx", size, caller - dh);
-    else
-        LOGI("DH malloc(size=%zu) caller=0x%lx", size, caller);
+    // 不要在此 LOG - malloc 在 DH 初始化期间调用频繁，会增加额外延迟
+    (void)caller;
     return ::malloc(size);
 }
 // ── 过滤 /proc/self/maps 生成 memfd ─────────────────────────────────────
@@ -2085,7 +2085,26 @@ static bool maps_line_should_pass(const char *line, const char *app_pkg) {
     return true;  // 其他（非 / 开头）→ 保留
 }
 
+// 缓存已过滤的 maps 内容（memfd），避免重复读取 /proc/maps
+// DH 在初始化期间多次 open /proc/self/maps，每次都读整个 maps 文件代价较大。
+// 策略：首次过滤后把 memfd 大小（字节数）和 fd 存下来，后续调用只做 dup + lseek。
+static std::atomic<int>  s_cached_maps_mfd{-1};
+static std::atomic<off_t> s_cached_maps_size{0};
+
 static FILE* make_filtered_maps_fd(const char *orig_path) {
+    // 尝试复用缓存（同一进程生命周期内 maps 内容基本稳定）
+    int cached = s_cached_maps_mfd.load(std::memory_order_acquire);
+    if (cached >= 0) {
+        int fd2 = ::dup(cached);
+        if (fd2 >= 0) {
+            ::lseek(fd2, 0, SEEK_SET);
+            FILE *f = ::fdopen(fd2, "r");
+            if (f) return f;
+            ::close(fd2);
+        }
+        // dup 失败时降级重新过滤
+    }
+
     FILE *orig = ::fopen(orig_path, "r");
     if (!orig) {
         LOGW("make_filtered_maps: cannot open %s: %s", orig_path, strerror(errno));
@@ -2117,16 +2136,35 @@ static FILE* make_filtered_maps_fd(const char *orig_path) {
             ++pass_cnt;
         } else {
             ++block_cnt;
-            // DEBUG: log what was blocked (first 80 chars of path)
-            LOGI("maps filter BLOCK: %.80s", line + (strrchr(line, ' ') ? (strrchr(line, ' ') - line + 1) : 0));
         }
     }
     ::fclose(orig);
     LOGI("make_filtered_maps: pass=%d block=%d for %s", pass_cnt, block_cnt, orig_path);
+    off_t sz = ::lseek(mfd, 0, SEEK_CUR);
     ::lseek(mfd, 0, SEEK_SET);
-    FILE *f = ::fdopen(mfd, "r");
-    if (!f) ::close(mfd);
-    return f;
+
+    // 缓存首次过滤结果（CAS 保证只设一次）
+    int expected = -1;
+    if (s_cached_maps_mfd.compare_exchange_strong(expected, mfd, std::memory_order_release)) {
+        s_cached_maps_size.store(sz, std::memory_order_relaxed);
+        // mfd 现在由 cache 持有；返回 dup'd fd 给调用者
+        int fd2 = ::dup(mfd);
+        if (fd2 >= 0) {
+            ::lseek(fd2, 0, SEEK_SET);
+            FILE *f = ::fdopen(fd2, "r");
+            if (f) return f;
+            ::close(fd2);
+        }
+        // dup 失败则直接返回原 mfd
+        FILE *f = ::fdopen(mfd, "r");
+        if (!f) ::close(mfd);
+        return f;
+    } else {
+        // 另一个调用已先设缓存；使用我们刚建好的 mfd 返回，不设缓存
+        FILE *f = ::fdopen(mfd, "r");
+        if (!f) ::close(mfd);
+        return f;
+    }
 }
 
 // openat 劫持：追踪 DexHelper 打开的文件
@@ -2218,6 +2256,15 @@ static FILE* dh_hooked_fopen(const char *path, const char *mode) {
 
 using FgetsFn    = char*(*)(char*, int, FILE*);
 using FreadFn    = size_t(*)(void*, size_t, size_t, FILE*);
+using FopenFn    = FILE*(*)(const char*, const char*);
+using MallocFn   = void*(*)(size_t);
+using OpenatFn   = int(*)(int, const char*, int, ...);
+// 预缓存 libc 函数地址（Zygote 阶段预解析后通过 fork 继承到子进程）
+static void*     gPreCacheMalloc  = nullptr;
+static void*     gPreCacheFopen   = nullptr;
+static void*     gPreCacheOpenat  = nullptr;
+static void*     gPreCacheFgtsCk  = nullptr;  // __fgets_chk
+static void*     gPreCacheFrdCk   = nullptr;  // __fread_chk
 using FscanfFn   = int(*)(FILE*, const char*, ...);
 using GetlineFn  = ssize_t(*)(char**, size_t*, FILE*);
 
@@ -2253,14 +2300,18 @@ static char* dh_hooked_fgets(char* s, int size, FILE* stream) {
         caller = stripped;
     }
     caller = untag_ptr(caller);
-    // 无条件日志（仅在 DexHelper 已加载时，避免淹没早期初始化日志）
-    if (gDexHelperBiasCache) {
-        LOGI("GOT-fgets called: caller=0x%lx size=%d dh=0x%lx", caller, size, gDexHelperBiasCache);
-    }
+    // 注意：不要在此处加 LOGI，DH 会调用 fgets 数千次读取 /proc/maps，
+    // 每次 LOGI (~90μs) × 11000次 = ~1秒额外开销，直接导致 ANR。
     uintptr_t off = 0;
     if (is_dh_caller(caller, &off)) {
-        LOGI("DexHelper fgets(size=%d) from DH+0x%lx → NULL (spoof not-hooked)", size, off);
-        return nullptr;
+        // 以前返回 NULL 以防止 SP 中毒检测，但实测 DH 不做 SP 中毒。
+        // 返回 NULL 导致 DH maps 扫描得不到数据，不设置 continuation handler (DH+0xF2FB0)，
+        // 进而 probe handler 走 "fail" 路径安装 SIG_DFL 杀进程。
+        // 修复：让 DH 实际读取过滤后的 maps（fopen 已替换为 memfd），
+        // DH 扫描到干净数据，会设置正确的 continuation handler。
+        FgetsFn fn = gOrigFgets;
+        if (!fn) { fn = reinterpret_cast<FgetsFn>(::dlsym(RTLD_DEFAULT, "fgets")); gOrigFgets = fn; }
+        return fn ? fn(s, size, stream) : nullptr;
     }
     FgetsFn fn = gOrigFgets;
     if (!fn) { fn = reinterpret_cast<FgetsFn>(::dlsym(RTLD_DEFAULT, "fgets")); gOrigFgets = fn; }
@@ -2286,12 +2337,11 @@ static size_t dh_hooked_fread(void* ptr, size_t sz, size_t nmemb, FILE* stream) 
         if (total_bytes > 100000UL && ptr != nullptr) {
             // 大文件（libc.so 等）：清零 buffer，返回成功（nmemb）让 DexHelper 以为读到了
             // 但 ELF magic 是全零 → 解析失败 → 跳过 GOT 检查
+            // 注意：不要加 LOGI，fread 调用很频繁（数万次）会造成 ANR
             ::memset(ptr, 0, total_bytes);
-            LOGI("DexHelper fread(sz=%zu×%zu=%.0f KB) from DH+0x%lx → zeroed+ok", 
-                 sz, nmemb, (double)total_bytes/1024.0, off);
             return nmemb;
         }
-        LOGI("DexHelper fread(sz=%zu×%zu) from DH+0x%lx → passthrough (small)", sz, nmemb, off);
+        // 小 fread（maps 内容读取）：直接 passthrough，不加 LOGI（性能关键路径）
     }
     FreadFn fn = gOrigFread;
     if (!fn) { fn = reinterpret_cast<FreadFn>(::dlsym(RTLD_DEFAULT, "fread")); gOrigFread = fn; }
@@ -2435,42 +2485,64 @@ static void patch_dexhelper_got(uintptr_t dh_base) {
     }
     // ── 动态扫描并替换 __stack_chk_fail ──────────────────────────────────────
     // DexHelper 故意破坏栈 canary，让 __stack_chk_fail 在函数 epilogue 被调用来自杀。
-    // 我们不知道其固定 GOT offset，改为扫描 DexHelper 整个 GOT 区域（已知 ~0xE6240–0xEB400），
-    // 找到 real___stack_chk_fail 的地址并替换为我们的 no-op 版本。
+    // 我们不知道其固定 GOT offset，改为扫描 DexHelper 整个 GOT 区域（已知 ~0xE6240–0xEB400）。
+    // 找到 real___stack_chk_fail / __stack_chk_guard 的地址并替换为我们的 no-op 版本。
+    //
+    // 注意：某些 Android 版本的 libc 把 __stack_chk_fail 放在不同地址，
+    // 或 DexHelper 通过 PLT trampoline 调用，导致地址不一致。
+    // 因此：同时查找 __stack_chk_fail 和它的 PLT 包装，扫描更宽的范围（0xC0000-0x120000）
     {
-        void *real_scf = ::dlsym(RTLD_DEFAULT, "__stack_chk_fail");
-        if (real_scf) {
+        // 尝试多种可能的符号名称（Android 版本间有差异）
+        const char *scf_syms[] = {
+            "__stack_chk_fail",
+            "__stack_chk_fail_local",
+        };
+        static constexpr uintptr_t kGotScan0 = 0xC0000UL;  // 扩大：原 0xE0000
+        static constexpr uintptr_t kGotScan1 = 0x120000UL; // 扩大：原 0x108000
+        int scf_total = 0;
+
+        // 预先 mprotect 整个扫描区域（逐页，跳过未映射的间隙）
+        for (uintptr_t pg = (dh_base + kGotScan0) & ~0xFFFUL;
+             pg < dh_base + kGotScan1; pg += 0x1000) {
+            ::mprotect(reinterpret_cast<void*>(pg), 0x1000, PROT_READ | PROT_WRITE);
+        }
+
+        for (const char *sym_name : scf_syms) {
+            void *real_scf = ::dlsym(RTLD_DEFAULT, sym_name);
+            if (!real_scf) {
+                LOGI("  dlsym(%s) = nullptr, skip", sym_name);
+                continue;
+            }
             uintptr_t real_scf_addr = reinterpret_cast<uintptr_t>(real_scf);
-            // GOT 在 ~0xE6000 - 0x108000 范围内（LOAD1 segment vaddr+vsize）
-            static constexpr uintptr_t kGotScan0 = 0xE0000UL;
-            static constexpr uintptr_t kGotScan1 = 0x108000UL;
+            LOGI("  scanning DH GOT for %s = 0x%lx in [0x%lx,0x%lx)",
+                 sym_name, real_scf_addr, kGotScan0, kGotScan1);
+
             uintptr_t *gstart = reinterpret_cast<uintptr_t*>(dh_base + kGotScan0);
             uintptr_t *gend   = reinterpret_cast<uintptr_t*>(dh_base + kGotScan1);
-            // make scan range writable page-by-page (avoid gaps between ELF segments)
-            for (uintptr_t pg = (dh_base + kGotScan0) & ~0xFFFUL;
-                 pg < dh_base + kGotScan1; pg += 0x1000) {
-                ::mprotect(reinterpret_cast<void*>(pg), 0x1000, PROT_READ | PROT_WRITE);
-            }
             int scf_count = 0;
             for (uintptr_t *p2 = gstart; p2 < gend; ++p2) {
                 uintptr_t pg_addr = reinterpret_cast<uintptr_t>(p2) & ~0xFFFUL;
-                // Skip pages that weren't made writable (unmapped gaps)
+                // Skip pages that couldn't be made writable (unmapped gaps)
                 if (::mprotect(reinterpret_cast<void*>(pg_addr), 0x1000, PROT_READ | PROT_WRITE) != 0) {
-                    // Skip to next page
                     p2 = reinterpret_cast<uintptr_t*>(pg_addr + 0x1000) - 1;
                     continue;
                 }
                 if (*p2 == real_scf_addr) {
                     uintptr_t off = reinterpret_cast<uintptr_t>(p2) - dh_base;
-                    LOGI("  DH GOT[__stack_chk_fail] 0x%lx: patched", off);
+                    LOGI("  DH GOT[%s] 0x%lx: patched (real=0x%lx)", sym_name, off, real_scf_addr);
                     *p2 = reinterpret_cast<uintptr_t>(&dh_hooked_stack_chk_fail);
                     ++scf_count;
+                    ++scf_total;
                 }
             }
             if (scf_count == 0) {
-                LOGW("  DH GOT[__stack_chk_fail] not found in 0x%lx-0x%lx (real=0x%lx)",
-                     kGotScan0, kGotScan1, real_scf_addr);
+                LOGW("  DH GOT[%s] not found in [0x%lx,0x%lx) (real=0x%lx)",
+                     sym_name, kGotScan0, kGotScan1, real_scf_addr);
             }
+        }
+        if (scf_total == 0) {
+            LOGW("  DH GOT[__stack_chk_fail*]: no entries patched! "
+                 "stack_chk crash at DH+0x31a38 will reach real abort()");
         }
     }
     // ── 扫描 malloc/openat/fopen 等用于追踪 DexHelper 检测行为 ─────────
@@ -2495,26 +2567,60 @@ static void patch_dexhelper_got(uintptr_t dh_base) {
         }
         uintptr_t *gs2 = reinterpret_cast<uintptr_t*>(dh_base + kGotScan0b);
         uintptr_t *ge2 = reinterpret_cast<uintptr_t*>(dh_base + kGotScan1b);
-        for (auto &e : kScanExtra) {
-            void *real_fn = ::dlsym(RTLD_DEFAULT, e.name);
-            if (!real_fn) continue;
-            uintptr_t real_addr = reinterpret_cast<uintptr_t>(real_fn);
-            int cnt = 0;
-            for (uintptr_t *p3 = gs2; p3 < ge2; ++p3) {
-                uintptr_t pg3 = reinterpret_cast<uintptr_t>(p3) & ~0xFFFUL;
-                if (::mprotect(reinterpret_cast<void*>(pg3), 0x1000, PROT_READ | PROT_WRITE) != 0) {
-                    p3 = reinterpret_cast<uintptr_t*>(pg3 + 0x1000) - 1;
-                    continue;
-                }
-                if (*p3 == real_addr) {
-                    uintptr_t off = reinterpret_cast<uintptr_t>(p3) - dh_base;
-                    LOGI("  DH GOT[%s] 0x%lx: hooked for tracing", e.name, off);
-                    *p3 = e.hook;
-                    ++cnt;
+        // 预先解析所有符号地址（避免在扫描循环中逐次调用 dlsym，每次约 5ms）
+        // 在 Zygote 阶段已预先设置 gOrigFgets/gOrigFread（通过 fork 继承），
+        // 其余符号首次在此处解析后缓存为静态变量。
+        struct ScanEntry {
+            const char *name;
+            uintptr_t   hook;
+            uintptr_t   real_addr;  // 0 表示未找到
+        };
+        static ScanEntry resolved[7] = {};  // 仅初始化一次（重要：通过 Zygote fork 继承后不重复 dlsym）
+        static bool resolved_done = false;
+        if (!resolved_done) {
+            resolved_done = true;
+            for (size_t ri = 0; ri < (sizeof(kScanExtra)/sizeof(kScanExtra[0])); ri++) {
+                resolved[ri].name = kScanExtra[ri].name;
+                resolved[ri].hook = kScanExtra[ri].hook;
+                // 优先使用 Zygote 预解析的全局地址（通过 fork 继承，零额外成本）
+                void *cached = nullptr;
+                const char *nm = kScanExtra[ri].name;
+                if (strcmp(nm, "fgets")       == 0) cached = reinterpret_cast<void*>(gOrigFgets);
+                else if (strcmp(nm, "fread")  == 0) cached = reinterpret_cast<void*>(gOrigFread);
+                else if (strcmp(nm, "fopen")  == 0) cached = gPreCacheFopen;
+                else if (strcmp(nm, "malloc") == 0) cached = gPreCacheMalloc;
+                else if (strcmp(nm, "openat") == 0) cached = gPreCacheOpenat;
+                else if (strcmp(nm, "__fgets_chk") == 0) cached = gPreCacheFgtsCk;
+                else if (strcmp(nm, "__fread_chk") == 0) cached = gPreCacheFrdCk;
+                if (cached) {
+                    resolved[ri].real_addr = reinterpret_cast<uintptr_t>(cached);
+                } else {
+                    void *fn = ::dlsym(RTLD_DEFAULT, nm);
+                    resolved[ri].real_addr = fn ? reinterpret_cast<uintptr_t>(fn) : 0;
                 }
             }
-            if (cnt == 0)
-                LOGW("  DH GOT[%s] not found in scan range (real=0x%lx)", e.name, real_addr);
+        }
+        // 一次性扫描 GOT，对所有符号同时匹配（减少扫描次数）
+        int scan_cnt[7] = {};
+        for (uintptr_t *p3 = gs2; p3 < ge2; ++p3) {
+            uintptr_t pg3 = reinterpret_cast<uintptr_t>(p3) & ~0xFFFUL;
+            if (::mprotect(reinterpret_cast<void*>(pg3), 0x1000, PROT_READ | PROT_WRITE) != 0) {
+                p3 = reinterpret_cast<uintptr_t*>(pg3 + 0x1000) - 1;
+                continue;
+            }
+            uintptr_t val = *p3;
+            for (size_t ri = 0; ri < (sizeof(kScanExtra)/sizeof(kScanExtra[0])); ri++) {
+                if (resolved[ri].real_addr && val == resolved[ri].real_addr) {
+                    uintptr_t off = reinterpret_cast<uintptr_t>(p3) - dh_base;
+                    LOGI("  DH GOT[%s] 0x%lx: hooked for tracing", resolved[ri].name, off);
+                    *p3 = resolved[ri].hook;
+                    ++scan_cnt[ri];
+                }
+            }
+        }
+        for (size_t ri = 0; ri < (sizeof(kScanExtra)/sizeof(kScanExtra[0])); ri++) {
+            if (resolved[ri].real_addr && scan_cnt[ri] == 0)
+                LOGW("  DH GOT[%s] not found in scan range (real=0x%lx)", resolved[ri].name, resolved[ri].real_addr);
         }
     }
     LOGI("DexHelper GOT patch done: %d entries patched (fork/kill/abort/syscall/sigaction/execl)", patched);
@@ -2979,8 +3085,9 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                     __builtin___clear_cache(reinterpret_cast<char*>(pc),
                                            reinterpret_cast<char*>(pc + 4));
                     // ── 记录 AUTIASP 上下文，供 SIGSEGV 兜底 handler 使用 ─────────────
-                    gAutiaspFiredInDH = true;
-                    gAutiaspSP        = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+                    gAutiaspFiredInDH    = true;
+                    gAutiaspSP           = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+                    gDhProbeForwardCount = 0;   // 重置转发计数
                     // ── 重扫 GOT：此时 DexHelper 的 lazy PLT 已被解析，
                     //   可以找到之前未解析的 fgets GOT 条目并 hook 住，
                     //   防止后续 fgets 调用再次触发 AUTIASP。
@@ -3164,6 +3271,27 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             ++gMainSuicideTries;
             return;
         }
+        // ── 最后 fallback：X30 通常是 BR 跳到垃圾地址前保存的合法返回地址 ──
+        // DexHelper 执行 `BR X<n>` (garbage) 时 X30 仍是调用方的 LR。
+        // 若 X30 是有效对齐地址（非 DexHelper / 非 libart），直接 return to X30。
+        {
+            uintptr_t x30 = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+#if defined(__aarch64__)
+            { register uintptr_t _l asm("x0") = x30;
+              asm volatile(".inst 0xDAC143E0\n" : "+r"(_l));  // XPACI X0
+              x30 = _l; }
+#endif
+            uintptr_t dh_b = gDexHelperBiasCache;
+            bool x30_in_dh = (dh_b != 0 && x30 >= dh_b && x30 < dh_b + 0x200000UL);
+            if (x30 > 0x10000UL && (x30 & 3u) == 0 && !x30_in_dh && !addr_in_libart(x30)) {
+                LOGI("unaligned SIGBUS: all strategies failed, returning to X30=0x%lx (tries=%d)",
+                     x30, gMainSuicideTries);
+                uc->uc_mcontext.pc = x30;
+                uc->uc_mcontext.regs[0] = 0;
+                ++gMainSuicideTries;
+                return;
+            }
+        }
         forward_to_original(sig, info, uctx);
         return;
     }
@@ -3185,20 +3313,25 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         if (pc_in_dh && (is_null_kill || is_accerr_kill)) {
 #if defined(__aarch64__)
             // ── 特殊情形 DH+0xa6bc4：检测函数 epilogue 处 ldr x8,[x22,0x28] ──
-            // 此指令用 x22 读 TPIDR+0x28（stack canary），但 x22 意外为 NULL。
-            // x22 本应在 DH+0xa6bac 通过 mrs x22,tpidr_el0 设置。
-            // 直接跳帧链会带着 x0=0 跳到外部调用者，导致 null-deref 循环。
-            // 修复：恢复 x22=TPIDR_EL0，重试该指令，让 DexHelper 正常返回。
+            // x22=NULL 导致 null-kill。之前"恢复 x22+重试"会让检测函数继续执行，
+            // 进而调用 libc 函数时 x0=NULL+0x6040 再次崩溃，形成无限循环。
+            // 正确做法：直接返回到 x30（=检测函数调用方的下一条指令，通常 DH+0xa6c98）
+            // 并将 x0 置 0（让调用方认为"未检测到"），彻底跳过检测函数的后续代码。
             if (is_null_kill && fault_addr == 0x28UL && pc - dh_bias == 0xa6bc4UL) {
-                uintptr_t tpidr = 0;
-                asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
-                if (tpidr > 0x10000UL) {
-                    LOGI("DH+0xa6bc4 null-kill(x22=NULL): restore x22=tpidr=0x%lx, retry",
-                         tpidr);
-                    uc->uc_mcontext.regs[22] = tpidr;
-                    // 不改 pc，重试指令
+                uintptr_t lr30 = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+#if defined(__aarch64__)
+                { register uintptr_t _l asm("x0") = lr30;
+                  asm volatile(".inst 0xDAC143E0\n" : "+r"(_l));  // XPACI
+                  lr30 = _l; }
+#endif
+                LOGI("DH+0xa6bc4 null-kill(x22=NULL): skip detection → return to LR=0x%lx x0=0",
+                     lr30);
+                if (lr30 > 0x10000UL && lr30 != pc) {
+                    uc->uc_mcontext.pc = lr30;
+                    uc->uc_mcontext.regs[0] = 0;
                     return;
                 }
+                // LR 不可用：fallthrough 到 frame-chain 路径
             }
 #endif
 
@@ -3312,10 +3445,76 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         if (!pc_in_dh2) {
             LOGI("DH-fgets null-deref: pc=0x%lx fault=0x%lx → jump DH+0xa6c68=0x%lx x0=0",
                  pc, fault_addr, dh_ret);
-            gAutiaspFiredInDH = false;   // 清除标志，避免重入
+            gAutiaspFiredInDH    = false;   // 清除标志，避免重入
+            gDhProbeForwardCount = 0;
             uc->uc_mcontext.pc = dh_ret;
             uc->uc_mcontext.regs[0] = 0;  // fgets returns NULL
             return;
+        }
+    }
+
+    // ─── 情形DH-STACK-PROBE: DexHelper 探测栈 guard page ───────────────────
+    // DH 计算 SP - stack_size ≈ guard page 地址，故意读它 → SEGV_ACCERR
+    // 目的：检测 SIGSEGV handler 是否被替换。
+    // 策略：skip the probe，返回 LR，x0=0（表示"探测未发现问题"）
+    // 也在 mprotect hook 时把函数入口 patch 成 MOV X0,0;RET（kCGBSuicideFnOffsets 0x491CCUL）
+    if (sig == SIGSEGV && info->si_code == SEGV_ACCERR
+            && gDexHelperBiasCache != 0) {
+        uintptr_t dh_base2 = gDexHelperBiasCache;
+        uintptr_t dh_end2  = dh_base2 + 0x200000UL;
+        bool pc_in_dh2 = (pc >= dh_base2 && pc < dh_end2);
+        uintptr_t sp_check = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+        // Guard page check: fault is in a large range below SP (stack guard region)
+        // typical: SP - fault ≈ 8MB (full stack usage)
+        // use a generous range: 2MB to 16MB below SP
+        bool fault_in_stack_guard = (sp_check > fault_addr
+                                     && (sp_check - fault_addr) > 0x200000UL
+                                     && (sp_check - fault_addr) < 0x1000000UL);
+        if (pc_in_dh2 && fault_in_stack_guard) {
+            // Log instructions around pc
+            uint32_t insns[8] = {};
+            for (int i = 0; i < 8; i++)
+                safe_read_bytes(pc + (uintptr_t)(i * 4), &insns[i], 4);
+            LOGI("DH-stack-probe: ACCERR pc=DH+0x%lx fault=0x%lx sp=0x%lx sp-fault=0x%lx",
+                 pc - dh_base2, fault_addr, sp_check, sp_check - fault_addr);
+            LOGI("DH-stack-probe: insns @pc: %08x %08x %08x %08x",
+                 insns[0], insns[1], insns[2], insns[3]);
+            uintptr_t lr2 = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+            if (lr2 > 0x10000UL) {
+                // Also try to patch the function entry at pc (or walk back to find it)
+                // so future calls don't crash
+                {
+                    // Walk back up to 128 instructions to find function entry (preceded by RET)
+                    uintptr_t fn_start = pc;
+                    for (int back = 1; back <= 32; back++) {
+                        uintptr_t candidate = pc - static_cast<uintptr_t>(back) * 4;
+                        uint32_t prev_insn = 0;
+                        if (!safe_read_bytes(candidate, &prev_insn, 4)) break;
+                        if (prev_insn == 0xD65F03C0u) {
+                            // RET found → function starts at candidate+4
+                            fn_start = candidate + 4;
+                            break;
+                        }
+                    }
+                    if (fn_start != pc) {
+                        LOGI("DH-stack-probe: fn_start=DH+0x%lx (found by walking back from DH+0x%lx)",
+                             fn_start - dh_base2, pc - dh_base2);
+                    } else {
+                        LOGI("DH-stack-probe: fn_start=DH+0x%lx (== pc, no preceding RET found)",
+                             pc - dh_base2);
+                    }
+                    // Patch fn_start with MOV X0,1; RET（返回1=探测"成功"，DH继续初始化）
+                    // 注意：不能返回0，DH 会在 siglongjmp 后自旋等待探测返回非零。
+                    if (patch_ret1_at(reinterpret_cast<void*>(fn_start), "stackguard.probe.cgb.runtime")) {
+                        LOGI("DH-stack-probe: patched fn_start=DH+0x%lx with MOV X0,1;RET",
+                             fn_start - dh_base2);
+                    }
+                }
+                LOGI("DH-stack-probe: → skip probe, return to LR=0x%lx x0=1", lr2);
+                uc->uc_mcontext.pc      = lr2;
+                uc->uc_mcontext.regs[0] = 1;
+                return;
+            }
         }
     }
 
@@ -3357,13 +3556,183 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                  depth, fp, saved_lr, stripped);
 
             if (stripped >= dh_base && stripped < dh_end) {
-                // 找到 DexHelper 的 malloc 调用返回地址
-                LOGI("DH-poison-TSD: DH frame depth=%d ret=0x%lx (DH+0x%lx) → NULL",
-                     depth, stripped, stripped - dh_base);
-                uc->uc_mcontext.pc        = stripped;
-                uc->uc_mcontext.regs[0]   = 0;        // malloc returns NULL
-                uc->uc_mcontext.regs[29]  = saved_fp; // restore fp
-                uc->uc_mcontext.sp        = fp + 16;  // past saved fp/lr pair
+                // 找到 DexHelper 帧（调用 TSD zero-init 的位置）
+                // 现象：DH 的 TSD（Thread Specific Data）指针初始为 poison sentinel
+                //       0xfff901010101，DH 在用它之前会 zero-init struct，
+                //       但 poison 地址根本没有映射 → SIGSEGV。
+                //
+                // 修复策略：
+                //   1. 找出哪个寄存器持有 poison 值（与 fault_addr 高位相同）
+                //   2. 把该寄存器替换为预分配的 512 字节合法缓冲区
+                //   3. 同时扫描 TLS / 栈范围，把内存里存储的同一 poison 值也替换掉
+                //      （这样下次 DH 读 TSD 也能拿到有效指针，不会再次崩溃）
+                //   4. 从 *同一条 PC* 继续执行（不跳 LR），让 DH 用修好的指针完成
+                //      STR/STP 初始化序列
+
+                // ── 诊断日志 ──────────────────────────────────────────────
+                uint32_t insn_at_pc = 0;
+                safe_read_bytes(pc, &insn_at_pc, 4);
+                uint32_t insn_p4 = 0, insn_p8 = 0, insn_p12 = 0;
+                safe_read_bytes(pc + 4,  &insn_p4,  4);
+                safe_read_bytes(pc + 8,  &insn_p8,  4);
+                safe_read_bytes(pc + 12, &insn_p12, 4);
+                LOGI("DH-poison-TSD: DH frame depth=%d ret=DH+0x%lx; pc=DH+0x%lx insn=%08x +4=%08x +8=%08x +12=%08x",
+                     depth, stripped - dh_base, pc - dh_base,
+                     insn_at_pc, insn_p4, insn_p8, insn_p12);
+                // 打印全部 x0-x30
+                for (int ri = 0; ri < 31; ri++) {
+                    LOGI("DH-poison-TSD: X%d=0x%lx", ri, (uintptr_t)uc->uc_mcontext.regs[ri]);
+                }
+                LOGI("DH-poison-TSD: sp=0x%lx lr(x30)=0x%lx",
+                     (uintptr_t)uc->uc_mcontext.sp,
+                     (uintptr_t)uc->uc_mcontext.regs[30]);
+
+                // ── 预分配 DH TSD 缓冲区（静态，signal-safe）──────────────
+                // 1024 字节足够容纳 DH 的任何 TSD struct（已知 malloc(224)）
+                // aligned(16) 保证 SIMD 访问安全
+                static uint8_t gDhTsdStorage[1024] __attribute__((aligned(16)));
+                static uintptr_t gDhTsdPtr = 0;  // 记录已分配的缓冲地址
+                if (gDhTsdPtr == 0) {
+                    __builtin_memset(gDhTsdStorage, 0, sizeof(gDhTsdStorage));
+                    gDhTsdPtr = reinterpret_cast<uintptr_t>(gDhTsdStorage);
+                }
+                void* tsd_buf = reinterpret_cast<void*>(gDhTsdPtr);
+
+                // ── 识别并修复持有 poison 值的寄存器 ──────────────────────
+                // 匹配条件：bits 32-55 相同（忽略顶字节 MTE tag，bit 56-63）
+                // fault_addr = 0x00c7014cfc5580a0 → fault_hi = 0xc7014c
+                // X8 = 0x08c7014cfc558040（MTE top byte = 0x08）→ 旧方案不匹配；去掉顶字节后匹配。
+                uint64_t fault_hi = (fault_addr >> 32) & 0x00FFFFFFU;  // bits 32-55，strip MTE tag
+                int patched_regs = 0;
+                for (int ri = 0; ri < 31; ri++) {
+                    uintptr_t v = static_cast<uintptr_t>(uc->uc_mcontext.regs[ri]);
+                    if (v > 0x100000000000UL && ((v >> 32) & 0x00FFFFFFU) == fault_hi) {
+                        LOGI("DH-poison-TSD: injecting TSD buf %p into X%d (was 0x%lx)", tsd_buf, ri, v);
+                        uc->uc_mcontext.regs[ri] = reinterpret_cast<uintptr_t>(tsd_buf);
+                        patched_regs++;
+                    }
+                }
+
+                // ── 扫描 TLS / 栈，把存储的 poison 也替换掉 ──────────────
+                uintptr_t tpidr_tsd = 0;
+#if defined(__aarch64__)
+                asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr_tsd));
+#endif
+                uintptr_t sp_tsd = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+                int mem_patched = 0;
+                auto patch_range = [&](uintptr_t base_s, uintptr_t base_e) {
+                    uintptr_t s = (base_s + 7u) & ~7UL;
+                    uintptr_t e = base_e & ~7UL;
+                    for (uintptr_t a = s; a + 8 <= e; a += 8) {
+                        uintptr_t val = 0;
+                        if (!safe_read_bytes(a, &val, 8)) continue;
+                        if (val > 0x100000000000UL && ((val >> 32) & 0x00FFFFFFU) == fault_hi) {
+                            LOGI("DH-poison-TSD: mem patch 0x%lx: 0x%lx -> %p", a, val, tsd_buf);
+                            *reinterpret_cast<volatile uintptr_t*>(a) = reinterpret_cast<uintptr_t>(tsd_buf);
+                            mem_patched++;
+                        }
+                    }
+                };
+                // TLS block: TPIDR_EL0 ~ TPIDR_EL0 + 8KB
+                if (tpidr_tsd > 0x1000)
+                    patch_range(tpidr_tsd, tpidr_tsd + 0x2000);
+                // 栈帧 SP-32KB ~ SP+4KB
+                if (sp_tsd > 0x8000)
+                    patch_range(sp_tsd - 0x8000, sp_tsd + 0x1000);
+                // FP 周围 (已知 fp=0x7fd9916da0)
+                patch_range(fp > 0x200 ? fp - 0x200 : 0, fp + 0x200);
+                // pthread TSD key_data 表（DexHelper 通过 pthread_setspecific 把 poison 存入该表）
+                // pth_ptr = *(uintptr_t*)(tpidr_el0 + 7*8)，key_data 从 pth_ptr+0x100 开始，共 128 项 × 16 字节
+                if (tpidr_tsd > 0) {
+                    uintptr_t pth_ptr = 0;
+                    if (safe_read_bytes(tpidr_tsd + 7 * 8, &pth_ptr, sizeof(pth_ptr)) && pth_ptr > 0x10000UL) {
+                        patch_range(pth_ptr + 0x100UL, pth_ptr + 0x100UL + 128 * 16);
+                    }
+                }
+                // ── DexHelper .data 区扫描 ─────────────────────────────────
+                // 日志分析：SIGBUS X30 fallback 后第一条指令为
+                //   LDR X8, [X27, #imm12]（imm12 max = 4095 → 32760 字节偏移）
+                // X27/X19 = dh+0xEC000 → poison 在 DexHelper 自己的 .data 段，
+                // 不在 pthread TSD 也不在栈上。扫描 callee-saved X19/X27/X28 所指区域。
+                {
+                    // 批量读 32KB 到本地缓冲后扫描，避免每 8 字节一个 syscall
+                    auto patch_range_buf = [&](uintptr_t base) {
+                        constexpr size_t CHUNK = 0x8000; // 32KB
+                        static uint8_t rbuf[CHUNK];
+                        struct iovec li { rbuf, CHUNK };
+                        struct iovec ri { reinterpret_cast<void*>(base), CHUNK };
+                        ssize_t got = syscall(__NR_process_vm_readv,
+                                              syscall(SYS_getpid), &li, 1, &ri, 1, 0);
+                        if (got <= 0) return;
+                        size_t words = static_cast<size_t>(got) / 8;
+                        for (size_t i = 0; i < words; i++) {
+                            uintptr_t val;
+                            __builtin_memcpy(&val, rbuf + i * 8, 8);
+                            if (val > 0x100000000000UL && ((val >> 32) & 0x00FFFFFFU) == fault_hi) {
+                                uintptr_t addr = base + i * 8;
+                                uintptr_t replacement = reinterpret_cast<uintptr_t>(tsd_buf);
+                                struct iovec wl { &replacement, 8 };
+                                struct iovec wr { reinterpret_cast<void*>(addr), 8 };
+                                ssize_t wn = syscall(__NR_process_vm_writev,
+                                                     syscall(SYS_getpid), &wl, 1, &wr, 1, 0);
+                                LOGI("DH-poison-TSD: mem patch 0x%lx: 0x%lx -> %p (writev=%zd)",
+                                     addr, val, tsd_buf, wn);
+                                if (wn == 8) mem_patched++;
+                            }
+                        }
+                    };
+                    // X19 callee-saved，常指向 DH TSD data 结构；X27 通常同值
+                    uintptr_t x19v = static_cast<uintptr_t>(uc->uc_mcontext.regs[19]);
+                    uintptr_t x27v = static_cast<uintptr_t>(uc->uc_mcontext.regs[27]);
+                    uintptr_t x28v = static_cast<uintptr_t>(uc->uc_mcontext.regs[28]);
+                    if (x19v > 0x10000UL && x19v < 0x800000000000UL) patch_range_buf(x19v);
+                    if (x27v > 0x10000UL && x27v < 0x800000000000UL && x27v != x19v) patch_range_buf(x27v);
+                    if (x28v > 0x10000UL && x28v < 0x800000000000UL) {
+                        uintptr_t x28base = (x28v >= 0x200 ? x28v - 0x200 : 0) & ~7UL;
+                        patch_range_buf(x28base);
+                    }
+                }
+                // ── DexHelper .data/.bss 兜底（仅在上面还没找到时）──────────
+                // dh+0xC0000 ~ dh+0x180000 分块批量扫，每块 32KB，共 ~768KB
+                if (mem_patched == 0) {
+                    uintptr_t dh_b = gDexHelperBiasCache;
+                    if (dh_b > 0) {
+                        for (uintptr_t off = 0xC0000UL; off < 0x180000UL; off += 0x8000UL) {
+                            if (mem_patched > 0) break; // 找到了就停
+                            // 复用上面同样的批量逻辑
+                            constexpr size_t CHUNK2 = 0x8000;
+                            static uint8_t rbuf2[CHUNK2];
+                            uintptr_t base2 = dh_b + off;
+                            struct iovec li2 { rbuf2, CHUNK2 };
+                            struct iovec ri2 { reinterpret_cast<void*>(base2), CHUNK2 };
+                            ssize_t got2 = syscall(__NR_process_vm_readv,
+                                                   syscall(SYS_getpid), &li2, 1, &ri2, 1, 0);
+                            if (got2 <= 0) continue;
+                            size_t words2 = static_cast<size_t>(got2) / 8;
+                            for (size_t i = 0; i < words2; i++) {
+                                uintptr_t val2;
+                                __builtin_memcpy(&val2, rbuf2 + i * 8, 8);
+                                if (val2 > 0x100000000000UL && ((val2 >> 32) & 0x00FFFFFFU) == fault_hi) {
+                                    uintptr_t addr2 = base2 + i * 8;
+                                    uintptr_t rep2 = reinterpret_cast<uintptr_t>(tsd_buf);
+                                    struct iovec wl2 { &rep2, 8 };
+                                    struct iovec wr2 { reinterpret_cast<void*>(addr2), 8 };
+                                    ssize_t wn2 = syscall(__NR_process_vm_writev,
+                                                          syscall(SYS_getpid), &wl2, 1, &wr2, 1, 0);
+                                    LOGI("DH-poison-TSD: DH-data patch 0x%lx: 0x%lx -> %p (writev=%zd)",
+                                         addr2, val2, tsd_buf, wn2);
+                                    if (wn2 == 8) mem_patched++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                LOGI("DH-poison-TSD: injected tsd_buf=%p regs_patched=%d mem_patched=%d → resuming at same PC",
+                     tsd_buf, patched_regs, mem_patched);
+
+                // ── 从同一 PC 恢复，让 DH 用修好的 X11 执行 STR/STP ──────
+                // 不修改 pc/sp/fp，仅注入了寄存器（和内存）
                 return;
             }
             fp = saved_fp;
@@ -3552,6 +3921,92 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                      fault_addr, tid);
                 syscall(SYS_exit_group, 0);
                 __builtin_unreachable();
+            }
+            // ── AUTIASP probe SIGSEGV：转发给 DexHelper 自己的 SIGSEGV handler ──
+            // DexHelper 流程：sigaction(SIGSEGV, DH+0x47e08) → AUTIASP;RET with LR=0x10
+            // 非 Xposed：AUTIASP(ok) → RET → 0x10 → SIGSEGV → DH handler → 继续
+            // 有 Xposed：AUTIASP(SIGILL) → 我们 patch→XPACI → RET → 0x10 → SIGSEGV
+            // 策略：AUTIASP 已触发时把此 SIGSEGV 转发给 DH 自己的 handler，
+            //       让 DH 认为 "probe 正常"，继续初始化，不触发 kill。
+            // DH 的 handler 可能返回后不修改 pc，导致第二次 SIGSEGV（由 DH 新注册
+            // 的第二个 handler 处理并设置继续地址）。允许最多 kMaxDhProbeForwards 次转发。
+            static constexpr int kMaxDhProbeForwards = 8;
+            if (gAutiaspFiredInDH && gDhSigsegvBlocked.load() && gMainSuicideTries == 0
+                && gDhProbeForwardCount < kMaxDhProbeForwards) {
+                uintptr_t dh_h = (gDhOwnSigsegv.sa_flags & SA_SIGINFO)
+                    ? reinterpret_cast<uintptr_t>(gDhOwnSigsegv.sa_sigaction)
+                    : reinterpret_cast<uintptr_t>(gDhOwnSigsegv.sa_handler);
+                uintptr_t dh = gDexHelperBiasCache;
+                bool in_dh = (dh != 0 && dh_h >= dh && dh_h < dh + 0x200000UL);
+                if (in_dh && dh_h > 0x10000UL) {
+                    // 在第一次转发前，打印 DH probe 相关数据用于诊断
+                    // DH+0x47e18: CBNZ W8, DH+0x47e34
+                    //   W8 = *(DH+0xf2fd0)：由 maps 扫描结果设置，扫描到干净环境=1
+                    //   W8 == 0 → 扫描未通过/安装 SIG_DFL(DH+0xf2fb0.sa_handler) → 进程死亡
+                    //   W8 != 0 → 扫描通过 → call DH+0x2b3d0(DH+0xf2fd8, 1) → 继续初始化
+                    // 注意：DH+0xf2fd0 应由 DH 自己的 maps 扫描设置（fgets passthrough 修复后）
+                    if (gDhProbeForwardCount == 0) {
+                        static constexpr uintptr_t kDHDetFlagOff    = 0xf2fd0UL;
+                        static constexpr uintptr_t kDHHandler2PtrOff = 0xf2fb0UL;
+                        static constexpr uintptr_t kDHJmpBufOff     = 0xf2fd8UL;
+                        volatile uint32_t *dflag =
+                            reinterpret_cast<volatile uint32_t*>(dh + kDHDetFlagOff);
+                        volatile uintptr_t *h2ptr =
+                            reinterpret_cast<volatile uintptr_t*>(dh + kDHHandler2PtrOff);
+                        volatile uint64_t *jbuf =
+                            reinterpret_cast<volatile uint64_t*>(dh + kDHJmpBufOff);
+                        LOGI("DH probe state: flag=0x%x h2ptr=0x%lx jbuf[11(lr)]=0x%lx jbuf[12(sp)]=0x%lx",
+                             (uint32_t)*dflag, (uintptr_t)*h2ptr,
+                             (uintptr_t)jbuf[11], (uintptr_t)jbuf[12]);
+                        // ── 修复：某些 maps 扫描路径（DH+0x43994）设置了 jmpbuf 但
+                        //   没有设置 flag。此时 flag=0 → DH handler 会安装 SIG_DFL 杀死进程。
+                        //   判断条件：flag=0 AND jbuf[11] 非零（已设置续执行地址）
+                        //   修复：强制设 flag=1，让 DH handler 走 "probe 通过" 路径。
+                        if (*dflag == 0 && jbuf[11] != 0) {
+                            LOGI("DH probe: flag=0 but jmpbuf valid (jbuf[11]=0x%lx) → force flag=1",
+                                 (uintptr_t)jbuf[11]);
+                            *dflag = 1;
+                        }
+                    }
+                    uintptr_t pc_before = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+                    LOGI("AUTIASP-probe SIGSEGV pc=0x%lx: forward#%d to DH handler=DH+0x%lx",
+                         pc, gDhProbeForwardCount, dh_h - dh);
+                    // ── 在 siglongjmp 前释放 DexHelper 门 ───────────────────────
+                    // AUTIASP probe 通过 → DH 进入 DEX 解密阶段，需要 worker 线程协作。
+                    // 若不释放，DH 的多线程 DEX 解密 worker 被 dex_thread_wrapper 阻塞，
+                    // 主线程忙等 worker → 100% CPU 自旋 → ANR（"failed to complete startup"）。
+                    // 注：DH worker 解密 DEX 在前，ART hook 在后；解密阶段释放是安全的。
+                    gDexLoading.store(false, std::memory_order_release);
+                    LOGI("AUTIASP-probe: DexHelper gate released (workers unblocked for decryption)");
+                    // ── DH 即将开始解密 ~100MB DEX，提升进程优先级确保在大核上运行 ──
+                    // 背景进程（bgAnr=true）默认运行在小核；提升优先级后调度器
+                    // 倾向将其迁移至大核（2-3x 更快），减少解密耗时，避免 ANR。
+                    // 失败时静默忽略（不影响功能）。
+                    {
+                        // nice -10：比普通应用（nice 0）高，但不超过音频线程（nice -16）
+                        ::setpriority(PRIO_PROCESS, 0, -10);
+                        // 也尝试 SCHED_BATCH 变为 SCHED_OTHER（如已是 SCHED_BATCH）
+                        struct sched_param sp_zero{};
+                        ::sched_setscheduler(0, SCHED_OTHER, &sp_zero);
+                    }
+                    gDhProbeForwardCount++;
+                    if (gDhOwnSigsegv.sa_flags & SA_SIGINFO) {
+                        gDhOwnSigsegv.sa_sigaction(sig, info, uctx);
+                    } else {
+                        gDhOwnSigsegv.sa_handler(sig);
+                    }
+                    uintptr_t pc_after = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+                    if (pc_after > 0x10000UL && pc_after != pc_before) {
+                        // DH handler 设置了合法继续地址 → 转发完成，清除 probe 状态
+                        LOGI("DH probe complete: pc=0x%lx (was 0x%lx), probe done", pc_after, pc_before);
+                        gAutiaspFiredInDH = false;
+                        gDhProbeForwardCount = 0;
+                    } else {
+                        LOGI("DH handler didn't set pc (pc=0x%lx), next SIGSEGV will forward#%d",
+                             pc_after, gDhProbeForwardCount);
+                    }
+                    return;
+                }
             }
             // 主线程自毁会把 SP/LR 清零。不改 DexHelper 代码（改了会被 syscall SIGKILL）。
             // 先回到检测分支的另一侧，让 JNI_OnLoad 把真正的 Application 解出来。
@@ -4156,17 +4611,34 @@ static bool install_sigsegv_handler() {
     //   • watchdog 线程 sigqueue() → si_code = SI_QUEUE (-1)
     //   • 其他线程 tgkill(main) → si_code = SI_TKILL (-6)
     //   • kill(getpid()) → si_code = SI_USER (0)
-    // 只要 gMainSuicideTries > 0（bypass 激活），一律吞掉。
-    // stack_chk_fail / abort() 也用 SI_TKILL，但那时进程已经报错无法修复，
-    // 实测中这些崩溃已被更早的处理链捕获；正常卸载（bypass 结束后）不再拦截。
+    //   • __stack_chk_fail → abort() → rt_tgsigqueueinfo → si_code = SI_QUEUE (-1)
+    //
+    // 拦截策略（双重条件）：
+    //   1. gMainSuicideTries > 0：bypass 已激活（SIGSEGV handler 已成功处理过自毁）
+    //   2. gDexHelperBiasCache != 0 && si_code <= 0：DexHelper 已加载，且信号来自进程外部
+    //      (si_code <= 0 包含 SI_QUEUE/-1、SI_TKILL/-6、SI_USER/0，不包含 SI_KERNEL/128)
+    //      这是为了覆盖 DexHelper 在第一次 SIGSEGV 被处理之前就发出 SIGABRT 的情况。
+    //      （例如：stack_chk_fail → abort() → rt_tgsigqueueinfo 在任何 SIGSEGV 之前触发）
     {
         struct sigaction sa_abrt{};
         sa_abrt.sa_sigaction = [](int sig, siginfo_t* info, void* /*ctx*/) {
-            if (sig == SIGABRT && gMainSuicideTries > 0) {
-                LOGI("SecNeo SIGABRT blocked si_code=%d from pid=%d uid=%d",
-                     info ? info->si_code : -99,
+            if (sig != SIGABRT) return;
+            int si_code = info ? info->si_code : 0;
+            // 条件 1：bypass 已通过 SIGSEGV handler 激活
+            bool bypass_active = (gMainSuicideTries > 0);
+            // 条件 2：DexHelper 已加载，且信号来自外部（非内核自发）
+            // si_code <= 0 覆盖 SI_QUEUE(-1)、SI_TKILL(-6)、SI_USER(0)
+            // 排除 SI_KERNEL(128) 和其他内核内部信号
+            bool dh_external = (gDexHelperBiasCache != 0 && si_code <= 0);
+            if (bypass_active || dh_external) {
+                LOGI("SecNeo SIGABRT blocked si_code=%d from pid=%d uid=%d "
+                     "(bypass_active=%d dh_external=%d dh_base=0x%lx tries=%d)",
+                     si_code,
                      info ? info->si_pid : -1,
-                     info ? info->si_uid : -1);
+                     info ? info->si_uid : -1,
+                     (int)bypass_active, (int)dh_external,
+                     (unsigned long)gDexHelperBiasCache,
+                     gMainSuicideTries);
                 return;  // 吞掉：DexHelper 自保杀手
             }
             // bypass 未激活时：恢复默认并重新发送
@@ -4415,15 +4887,24 @@ static void scan_and_nop_dexhelper_region(void *addr, size_t len, MprotectFn ori
     static constexpr uint32_t kStrXzrX28_3f8 = 0xF901FF9F;  // STR XZR,[X28,#0x3F8]  Rn=28(11100)
     static constexpr uint32_t kNop            = 0xD503201F;  // NOP
 
-    // 先读扫描（读权限已有），找目标后再改写权限写 NOP，避免不必要的 mprotect
-    uint32_t *p     = reinterpret_cast<uint32_t *>(addr);
-    size_t    count = len / 4;
+    // 性能修复：一次性批量读整页（单次 process_vm_readv），避免逐字节 syscall。
+    // 旧版本逐 uint32_t 调用 safe_read_bytes → 每页 1024 次 syscall，造成 mprotect hook 整体
+    // 执行时间 > 1秒，推高 DH 初始化耗时触发 ANR。
+    static constexpr size_t kMaxBufWords = 0x1000 / 4;  // 最多扫描 4KB = 1 页
+    uint32_t buf[kMaxBufWords];
+    size_t read_words = (len / 4) < kMaxBufWords ? (len / 4) : kMaxBufWords;
+    {
+        struct iovec local_iov  = {buf, read_words * 4};
+        struct iovec remote_iov = {addr, read_words * 4};
+        ssize_t n = syscall(__NR_process_vm_readv, syscall(SYS_getpid),
+                            &local_iov, 1, &remote_iov, 1, 0);
+        if (n <= 0) return;
+        read_words = static_cast<size_t>(n) / 4;
+    }
+
     bool any_found = false;
-    for (size_t i = 0; i < count; i++) {
-        uint32_t ins = 0;
-        // safe_read_bytes 避免直接 p[i] 在读阶段崩溃
-        if (!safe_read_bytes(reinterpret_cast<uintptr_t>(&p[i]), &ins, sizeof(ins))) break;
-        if (ins == kStrXzrX27_3f8 || ins == kStrXzrX27_3f0 || ins == kStrXzrX28_3f8) {
+    for (size_t i = 0; i < read_words; i++) {
+        if (buf[i] == kStrXzrX27_3f8 || buf[i] == kStrXzrX27_3f0 || buf[i] == kStrXzrX28_3f8) {
             any_found = true;
             break;
         }
@@ -4437,17 +4918,19 @@ static void scan_and_nop_dexhelper_region(void *addr, size_t len, MprotectFn ori
         return;
     }
 
+    // 重新直接扫描（已有写权限），使用 buf[] 中的索引定位目标地址后写 NOP。
+    uint32_t *p = reinterpret_cast<uint32_t *>(addr);
     int found = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (p[i] == kStrXzrX27_3f8 || p[i] == kStrXzrX27_3f0 || p[i] == kStrXzrX28_3f8) {
-            LOGI("DexHelper scan: NOP ins=0x%08x at 0x%lx", p[i],
+    for (size_t i = 0; i < read_words; i++) {
+        if (buf[i] == kStrXzrX27_3f8 || buf[i] == kStrXzrX27_3f0 || buf[i] == kStrXzrX28_3f8) {
+            LOGI("DexHelper scan: NOP ins=0x%08x at 0x%lx", buf[i],
                  reinterpret_cast<uintptr_t>(&p[i]));
             p[i] = kNop;
             found++;
         }
     }
     __builtin___clear_cache(reinterpret_cast<char*>(addr),
-                            reinterpret_cast<char*>(addr) + len);
+                            reinterpret_cast<char*>(addr) + read_words * 4);
     orig_mprotect(addr, len, PROT_READ | PROT_EXEC);  // 恢复原权限
     LOGI("DexHelper scan: NOP'd %d STR-XZR gadgets in 0x%lx+0x%lx", found,
          reinterpret_cast<uintptr_t>(addr), len);
@@ -4514,6 +4997,7 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                 // （如 ScoutStat 对应 0x4A2EC）自己的栈已耗尽，signal handler 无法
                 // 在其栈上运行，必须在此提前 patch 为 MOV X0,0;RET。
                 {
+                    // 自杀函数：patch 成 MOV X0,0;RET（返回0=未检测到篡改）
                     static const uintptr_t kCGBSuicideFnOffsets[] = {
                         0xa6b90UL,  // DexHelper detection function (patch to MOV X0,0;RET to skip)
                         0x4A21CUL,  // main-thread Xposed check suicide #1
@@ -4546,6 +5030,29 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                             if (first == 0xD65F03C0u || first == 0xD503201Fu) continue; // 已是RET/NOP
                             gInMprotectHook = true;
                             patch_ret0_at(fn, label);
+                            gInMprotectHook = false;
+                        }
+                    }
+                    // 探测函数：patch 成 MOV X0,1;RET（返回1=探测"成功"，DH继续初始化）
+                    // DH+0x491CC 是栈 guard page 探测函数。
+                    // DH init 在 siglongjmp 后调用它，期望返回非零（表明探测通过）。
+                    // 如果返回0，DH 会自旋等待探测成功 → 100% CPU → ANR。
+                    static const uintptr_t kCGBProbeFnOffsets[] = {
+                        0x491CCUL,  // stack-guard-page probe: return 1 = probe "succeeded"
+                    };
+                    static const char *kCGBProbeLabels[] = {
+                        "stackguard.probe.cgb.491cc.ret1",
+                    };
+                    for (size_t i = 0; i < sizeof(kCGBProbeFnOffsets)/sizeof(kCGBProbeFnOffsets[0]); i++) {
+                        uintptr_t off = kCGBProbeFnOffsets[i];
+                        const char *label = kCGBProbeLabels[i];
+                        void *fn = reinterpret_cast<void*>(bias + off);
+                        uint32_t first = 0;
+                        if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, sizeof(first))) {
+                            if (first == 0xD65F03C0u || first == 0xD503201Fu) continue; // 已是RET/NOP
+                            if (first == 0x52800020u || first == 0xD2800020u) continue; // 已是MOV W0,1
+                            gInMprotectHook = true;
+                            patch_ret1_at(fn, label);
                             gInMprotectHook = false;
                         }
                     }
@@ -5277,4 +5784,16 @@ static void bangcle_ctor() {
     // 注意：此时 gMainTid 会被设置为 Zygote 主线程 tid（通常 1），
     // 在 fork 出的目标进程里 is_main 始终为 false，非主线程自毁走 SYS_exit(0)，安全。
     install_sigsegv_handler();
+
+    // ── Zygote 预热：提前解析 dlsym 地址，fork 后子进程直接使用缓存值 ───────
+    // DexHelper GOT 扫描需要 fgets/fread/fopen/malloc/openat 等地址，
+    // 每次 dlsym 约 5ms；在 Zygote 阶段预解析后通过 fork() 传递，
+    // 完全消除目标进程启动期间的 dlsym 开销（节省 ~35ms ANR 预算）。
+    if (!gOrigFgets)      gOrigFgets      = reinterpret_cast<FgetsFn>(::dlsym(RTLD_DEFAULT, "fgets"));
+    if (!gOrigFread)      gOrigFread      = reinterpret_cast<FreadFn>(::dlsym(RTLD_DEFAULT, "fread"));
+    if (!gPreCacheFopen)  gPreCacheFopen  = ::dlsym(RTLD_DEFAULT, "fopen");
+    if (!gPreCacheMalloc) gPreCacheMalloc = ::dlsym(RTLD_DEFAULT, "malloc");
+    if (!gPreCacheOpenat) gPreCacheOpenat = ::dlsym(RTLD_DEFAULT, "openat");
+    if (!gPreCacheFgtsCk) gPreCacheFgtsCk = ::dlsym(RTLD_DEFAULT, "__fgets_chk");
+    if (!gPreCacheFrdCk)  gPreCacheFrdCk  = ::dlsym(RTLD_DEFAULT, "__fread_chk");
 }
