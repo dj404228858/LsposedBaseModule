@@ -2955,8 +2955,7 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         // XPACI X30 仅剥离 PAC 位、不做验证，之后 RET 可正确跳回原始 LR。
         // 该 patch 是幂等的：同一地址再次触发 SIGILL 时，XPACI 不是 AUTIASP，
         // 所以 ill_ins == 0xD50323BF 条件不满足，不会重复进入。
-        if (is_main
-                && (gDexHelperBiasCache != 0 || gPatchedIsHooked || gMainSuicideTries > 0)
+        if ((gDexHelperBiasCache != 0 || gPatchedIsHooked || gMainSuicideTries > 0)
                 && info != nullptr && info->si_code == ILL_ILLOPN
                 && pc > 0x10000UL) {
             uint32_t ill_ins = 0;
@@ -3065,9 +3064,51 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                              pc, gMainSuicideTries,
                              pc_in_dh_exact ? "x0=0" : "x0=keep", sp_val);
                     } else {
-                        // LR 无效（PAC 剥离失败）：回退到旧路径（重试指令）
+                        // LR 无效（如 DexHelper 注入了 kill sentinel 0x10/0x20 等小地址）。
+                        // 重试 AUTIASP→RET 会跳到该无效地址再次崩溃。
+                        // 修复：从帧链 [x29+8] 读上层真实调用者返回地址并直接跳过去。
+                        uintptr_t fp2 = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+                        uintptr_t real_ret2 = 0;
+                        // 尝试逐层向上找有效的 caller return address
+                        for (int _depth = 0; _depth < 8 && fp2 > 0x10000UL; _depth++) {
+                            uintptr_t ret_slot = fp2 + 8;
+                            if ((ret_slot & 7) != 0) break;
+                            uintptr_t cand = 0;
+                            volatile uintptr_t *pp = reinterpret_cast<volatile uintptr_t*>(ret_slot);
+                            cand = *pp;
+#if defined(__aarch64__)
+                            {
+                                register uintptr_t _c asm("x0") = cand;
+                                asm volatile(".inst 0xDAC143E0\n" : "+r"(_c));  // XPACI
+                                cand = _c;
+                            }
+#endif
+                            if (cand > 0x10000UL) {
+                                real_ret2 = cand;
+                                break;
+                            }
+                            // 读 [fp] = prev_fp 继续向上
+                            uintptr_t prev_fp = 0;
+                            volatile uintptr_t *pfp = reinterpret_cast<volatile uintptr_t*>(fp2);
+                            prev_fp = *pfp;
+                            fp2 = prev_fp;
+                        }
                         LOGI("AUTIASP→XPACI X30 patch at 0x%lx (DH patched, tries=%d); "
-                             "retrying (bad LR=0x%lx)", pc, gMainSuicideTries, stripped_lr);
+                             "bad LR=0x%lx → frame-chain ret=0x%lx is_main=%d",
+                             pc, gMainSuicideTries, stripped_lr, real_ret2, (int)is_main);
+                        if (real_ret2 > 0x10000UL) {
+                            uc->uc_mcontext.pc = real_ret2;
+                            return;
+                        }
+                        // 帧链也无效：
+                        // 非主线程（DexHelper watchdog）→ 直接退出线程，避免冻结进程
+                        if (!is_main) {
+                            LOGI("AUTIASP bad LR non-main tid=%d → exit thread", tid);
+                            syscall(SYS_exit, 0);
+                            __builtin_unreachable();
+                        }
+                        // 主线程无法恢复：重试（后续会被 main-suicide 拦截）
+                        LOGI("AUTIASP bad LR, frame-chain also invalid - retrying");
                     }
                     return;
                 }
@@ -4090,22 +4131,8 @@ static bool install_sigsegv_handler() {
     gDexHelperBiasCache = so_bias(kDexHelperSo);
     LOGI("bias cache: libart=0x%lx dexhelper=0x%lx main_tid=%d sub=%d",
          gLibartBiasCache, gDexHelperBiasCache, gMainTid, (int)gIsSubProcess);
-    // ── 预防 DexHelper 检测函数运行：写 non-zero 到 [DH+0x1077d0] ──────────
-    // DH+0xa6bbc: ldr x0, [x23, 0x7d0]  (x23+0x7d0 = DH+0x1077d0)
-    // DH+0xa6bc0: cbz x0, detection      ← 如果该值非零，函数直接走 early-return，
-    // 不再执行 TSD 毒化逻辑，彻底绕过 DexHelper 检测。
-    if (gDexHelperBiasCache != 0) {
-        volatile uint64_t *dh_cache_ptr =
-            reinterpret_cast<volatile uint64_t *>(gDexHelperBiasCache + 0x1077d0UL);
-        if (*dh_cache_ptr == 0) {
-            *dh_cache_ptr = 1ULL;   // 任意非零值，让 cbz 不跳转
-            LOGI("DH detection-cache[0x1077d0] pre-poisoned to 1 (dh=0x%lx)",
-                 gDexHelperBiasCache);
-        } else {
-            LOGI("DH detection-cache[0x1077d0] already non-zero: 0x%llx",
-                 (unsigned long long)*dh_cache_ptr);
-        }
-    }
+    // NOTE: DexHelper detection function (DH+0xa6b90) is patched to MOV X0,0;RET
+    // in the mprotect hook (kCGBSuicideFnOffsets) when the DexHelper page is decrypted.
     if (gSigInstalled) return true;
 
     struct sigaction sa{};
@@ -4488,6 +4515,7 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                 // 在其栈上运行，必须在此提前 patch 为 MOV X0,0;RET。
                 {
                     static const uintptr_t kCGBSuicideFnOffsets[] = {
+                        0xa6b90UL,  // DexHelper detection function (patch to MOV X0,0;RET to skip)
                         0x4A21CUL,  // main-thread Xposed check suicide #1
                         0x4A2ECUL,  // watchdog thread suicide (ScoutStat)
                         0x41648UL,  // main-thread Xposed check suicide #2
@@ -4497,14 +4525,27 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                         0x41710UL,  // possible variant
                         0x41060UL,  // possible variant
                     };
-                    for (uintptr_t off : kCGBSuicideFnOffsets) {
+                    static const char *kCGBSuicideLabels[] = {
+                        "detection.cgb.mprotect",    // DH+0xa6b90
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                        "suicide.cgb.stackof.prepatch",
+                    };
+                    for (size_t i = 0; i < sizeof(kCGBSuicideFnOffsets)/sizeof(kCGBSuicideFnOffsets[0]); i++) {
+                        uintptr_t off = kCGBSuicideFnOffsets[i];
+                        const char *label = kCGBSuicideLabels[i];
                         void *fn = reinterpret_cast<void*>(bias + off);
                         // 检查地址可访问且是合法函数入口（首指令不是 NOP/RET）
                         uint32_t first = 0;
                         if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, sizeof(first))) {
                             if (first == 0xD65F03C0u || first == 0xD503201Fu) continue; // 已是RET/NOP
                             gInMprotectHook = true;
-                            patch_ret0_at(fn, "suicide.cgb.stackof.prepatch");
+                            patch_ret0_at(fn, label);
                             gInMprotectHook = false;
                         }
                     }
