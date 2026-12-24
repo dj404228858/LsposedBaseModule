@@ -6,10 +6,13 @@
 #include <link.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 
 #ifndef __NR_process_vm_readv
 #define __NR_process_vm_readv 270
@@ -625,6 +628,9 @@ void try_patch_mp(void *handle) {
 }
 
 // ─── pthread_create hook（保留但改为辅助机制，主防线改为 SIGSEGV handler） ──
+// gDexHelperBiasCache 前移：my_pthread_create 需要在 install_sigsegv_handler 之前用到
+static uintptr_t gDexHelperBiasCache = 0;
+static std::atomic<bool> gDhSigsegvBlocked{false};
 static std::atomic<bool> gDexLoading{false};
 
 struct DexThreadArg {
@@ -647,8 +653,28 @@ static void *dex_thread_wrapper(void *a) {
 using PthreadCreateFn = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static PthreadCreateFn gOrigPthreadCreate = nullptr;
 
+// DexHelper 看门狗线程桩：用于替换 DexHelper 创建的所有后台线程（如 tgkill 定时器）。
+// pause() 永久休眠，永不发送 SIGKILL。
+static void* dh_watchdog_stub(void* /*arg*/) {
+    // 阻止 DexHelper 看门狗线程执行，永久 pause（等待不会到来的信号）。
+    // 这样 DexHelper 的 tgkill 定时器永不触发。
+    for (;;) {
+        pause();  // async-signal-safe sleep
+    }
+    return nullptr;
+}
+
 static int my_pthread_create(pthread_t *thr, const pthread_attr_t *attr,
                               void *(*fn)(void *), void *arg) {
+    uintptr_t dh = gDexHelperBiasCache;
+    uintptr_t fn_addr = reinterpret_cast<uintptr_t>(fn);
+    bool fn_in_dh = (dh && fn_addr >= dh && fn_addr < dh + 0x200000UL);
+
+    if (fn_in_dh) {
+        // DexHelper 创建的后台线程（通常是看门狗 / tgkill 定时器）→ 替换为永眠桩
+        LOGI("DexHelper pthread_create(fn=DH+0x%lx) → BLOCKED (watchdog stub)", fn_addr - dh);
+        return gOrigPthreadCreate(thr, attr, dh_watchdog_stub, nullptr);
+    }
     if (gDexLoading.load(std::memory_order_acquire)) {
         auto *ta = new DexThreadArg{fn, arg};
         return gOrigPthreadCreate(thr, attr, dex_thread_wrapper, ta);
@@ -669,6 +695,7 @@ static PthreadHook gPthreadHook;
 static struct sigaction gOldSigsegv;
 static struct sigaction gOldSigbus;
 static struct sigaction gOldSigill;
+static struct sigaction gOldSigabrt;
 
 // 进程类型缓存：-1=未知（zygote继承），0=非目标进程，1=目标进程
 // 在 handler 里首次调用时确定并缓存，避免重复读 cmdline。
@@ -713,12 +740,20 @@ static uintptr_t gLibartBiasCache    = 0;
 // DexHelper 自毁恢复时，从 LoadNativeLibrary 里扫到的 BLR+4（SetClassLoaderOverride 调用点后一条）
 // SIGILL 在 SetClassLoaderOverride 里失败时用此地址直接跳回 LoadNativeLibrary 继续执行
 static volatile uintptr_t gSetClassLoaderReturn = 0;
+// LoadNativeLibrary prologue 里 "ADD x29, SP, #N" 的 N，用于在 SIGILL in SCO 后修正 SP。
+// SP_correct = x29_at_sigill - gLNLSPFromX29Offset
+// 0 = 未扫到（用旧的兜底逻辑）
+static volatile uint32_t gLNLSPFromX29Offset = 0;
 static uintptr_t gSelfLo = 0;
 static uintptr_t gSelfHi = 0;
 static uintptr_t gQuickToInterp = 0;
-static uintptr_t gDexHelperBiasCache = 0;
+// gDexHelperBiasCache 已前移到 pthread hook 处
 // ART crash skip 计数，防止无限循环（每个线程独立）
 static thread_local int gArtSkipCount = 0;
+
+// AUTIASP 在 DexHelper fgets 链里触发时的上下文快照（供 SIGSEGV handler 兜底）
+static volatile bool gAutiaspFiredInDH = false;   // AUTIASP 在 DexHelper maps scan 触发
+static volatile uintptr_t gAutiaspSP   = 0;       // __sread epilogue 时的 SP
 // 是否为子进程（:push / :tools 等）；子进程主线程自毁直接 exit_group，不尝试恢复
 static bool gIsSubProcess = false;
 
@@ -1368,6 +1403,31 @@ static void refill_jni_onload_regs(ucontext_t *uc, uintptr_t lr, uintptr_t sp, u
             if (call_at != 0 && ab2 != 0 &&
                 call_at >= ab2 + 0x600000UL && call_at < ab2 + 0x700000UL) {
                 gSetClassLoaderReturn = call_at + 4;
+                // 顺便扫 LoadNativeLibrary 的 prologue，找 "ADD x29, SP, #N" 缓存 N
+                // 以便 SIGILL in SCO 后按 x29 - N 修正 SP（而非硬编码 0xe0）
+                // 向后最多扫 4096 条指令找 PACIASP（函数起始），再向前找 ADD x29,SP,#N
+                if (gLNLSPFromX29Offset == 0) {
+                    for (int d = 1; d <= 4096; d++) {
+                        uintptr_t addr = call_at - static_cast<uintptr_t>(d) * 4;
+                        if (addr < 0x10000) break;
+                        uint32_t ins = 0;
+                        if (!safe_read_bytes(addr, &ins, sizeof(ins))) break;
+                        if (ins != 0xD503233Fu) continue;  // PACIASP
+                        // 找到函数起始，向前扫 ADD x29, SP, #N
+                        for (int f = 1; f < 128; f++) {
+                            uint32_t ainst = 0;
+                            if (!safe_read_bytes(addr + static_cast<uintptr_t>(f) * 4, &ainst, sizeof(ainst))) break;
+                            // ADD x29, SP, #imm12 (shift=0): (ainst & 0xFFC003FF) == 0x910003FD
+                            if ((ainst & 0xFFC003FFu) == 0x910003FDu) {
+                                uint32_t imm12 = (ainst >> 10) & 0xFFFu;
+                                gLNLSPFromX29Offset = imm12;
+                                LOGI("refill: LNL SP offset from x29 = 0x%x (d=%d f=%d)", imm12, d, f);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
                 LOGI("refill: saved SCO-return=0x%lx (blr=0x%lx)",
                      static_cast<unsigned long>(gSetClassLoaderReturn),
                      static_cast<unsigned long>(call_at));
@@ -1450,11 +1510,26 @@ static bool resume_to_frame(ucontext_t *uc, uintptr_t slot, uintptr_t fp, uintpt
         // LoadNativeLibrary 在 blr JNI_OnLoad 后立刻 ldr x8, [x20, #8]
         if (is_call && here == 0xF9400688u) jni_onload = true;
     }
-    // LoadNativeLibrary 的序言是 sub sp,#0x140; add x29,sp,#0xe0。
-    // 自毁函数自己的序言解析会把 SP 算偏，这里按调用方帧强制对齐。
-    if (jni_onload && fp > 0xe0) {
-        sp = fp - 0xe0;
-        refill_jni_onload_regs(uc, lr, sp, fp);
+    // LoadNativeLibrary 的序言是 sub sp,#N; add x29,sp,#M。
+    // 自毁函数自己的序言解析会把 SP 算偏，这里按 gLNLSPFromX29Offset（动态扫 prologue 得到的 M）
+    // 或兜底 0xe0 对齐。
+    // 注意：gLNLSPFromX29Offset 可能在首次 refill 时才被设置，需在 refill 后重新应用。
+    {
+        uint32_t lnl_off = gLNLSPFromX29Offset;
+        uint32_t use_off = (lnl_off > 0 && lnl_off < 0x1000) ? lnl_off : 0xe0u;
+        if (jni_onload && fp > use_off) {
+            sp = fp - use_off;
+            refill_jni_onload_regs(uc, lr, sp, fp);
+            // refill 内部可能首次扫到了 gLNLSPFromX29Offset，重新读并修正 SP
+            uint32_t post_off = gLNLSPFromX29Offset;
+            if (post_off > 0 && post_off < 0x1000 && post_off != use_off && fp > post_off) {
+                sp = fp - post_off;
+                uc->uc_mcontext.sp = sp;
+                LOGI("try_resume: SP re-corrected fp=0x%lx N=0x%x->0x%x sp=0x%lx",
+                     static_cast<unsigned long>(fp), use_off, post_off,
+                     static_cast<unsigned long>(sp));
+            }
+        }
     }
     if (jni_onload && !looks_like_jnienv(static_cast<uintptr_t>(uc->uc_mcontext.regs[20]))) {
         uintptr_t bases[2] = {sp, fp};
@@ -1818,17 +1893,643 @@ static bool try_complete_load_native_library(ucontext_t *uc) {
         int off = 0, imm = 0;
         if (!decode_ldp_fp_lr(a, &off) || off != frame) continue;
         if (!decode_add_sp(b, &imm) || imm < off || imm > 0x800) continue;
-        if (c != 0xD65F03C0u) continue;
-        uc->uc_mcontext.pc = at;
-        uc->uc_mcontext.regs[0] = 1;
-        LOGI("LoadNativeLibrary epilogue: pc=0x%lx frame=0x%x add=0x%x", at, frame, imm);
+        // 匹配：LDP → ADD → RET（无 PAC）
+        if (c == 0xD65F03C0u) {
+            uc->uc_mcontext.pc = at;
+            uc->uc_mcontext.regs[0] = 1;
+            LOGI("LoadNativeLibrary epilogue: pc=0x%lx frame=0x%x add=0x%x", at, frame, imm);
+            return true;
+        }
+        // 匹配：LDP → ADD → AUTIASP → RET（有 PAC 验证）
+        // AUTIASP = 0xD50323BF。跳到 LDP，执行完后 AUTIASP 会触发 SIGILL ILL_ILLOPN，
+        // 由上方的 AUTIASP fallback handler 接住并 strip PAC 继续。
+        if (c == 0xD50323BFu) {
+            uint32_t d = 0;
+            if (safe_read_bytes(at + 12, &d, sizeof(d)) && d == 0xD65F03C0u) {
+                uc->uc_mcontext.pc = at;
+                uc->uc_mcontext.regs[0] = 1;
+                LOGI("LoadNativeLibrary epilogue (w/AUTIASP): pc=0x%lx frame=0x%x add=0x%x", at, frame, imm);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ─── DexHelper GOT 劫持 ────────────────────────────────────────────────────────
+// DexHelper 通过自己 PLT 里的 abort/kill/_exit/exit/syscall/sigaction 自杀。
+// 以下 ELF 偏移来自 com.cgbchina.xpt libDexHelper.so 实测分析。
+// LOAD1 (-rw-) 无需 mprotect，直接写 GOT 即可。
+static constexpr uintptr_t kDHGotAbort     = 0xe9da8UL;
+static constexpr uintptr_t kDHGotExitU     = 0xe9e50UL;  // _exit
+static constexpr uintptr_t kDHGotSyscall   = 0xea560UL;
+static constexpr uintptr_t kDHGotSigaction = 0xea5a8UL;
+static constexpr uintptr_t kDHGotKill      = 0xea858UL;
+static constexpr uintptr_t kDHGotExit      = 0xea898UL;  // exit
+static constexpr uintptr_t kDHGotFork      = 0xea288UL;  // fork → 阻止子进程看门狗
+static constexpr uintptr_t kDHGotSignal    = 0xe9d80UL;  // signal → 防止重置 handler
+static constexpr uintptr_t kDHGotExecl     = 0xea9b0UL;  // execl → 阻止 exec 类攻击
+
+// 对 DexHelper 来说 "死亡 syscall" 是 SYS_tgkill/SYS_kill 带 SIGABRT/SIGKILL，
+// 以及 SYS_exit / SYS_exit_group。
+#include <sys/syscall.h>
+
+static pid_t dh_hooked_fork() {
+    LOGI("DexHelper fork() intercepted -> blocked (return -1)");
+    errno = EPERM;
+    return -1;  // 阻止子进程看门狗
+}
+static sighandler_t dh_hooked_signal(int sig, sighandler_t handler) {
+    const char *signame = (sig == SIGILL ? "SIGILL" : sig == SIGSEGV ? "SIGSEGV" :
+                           sig == SIGBUS ? "SIGBUS" : sig == SIGABRT ? "SIGABRT" :
+                           sig == SIGKILL ? "SIGKILL" : "?");
+    uintptr_t h = reinterpret_cast<uintptr_t>(handler);
+    LOGI("DexHelper signal(%s/%d, 0x%lx) intercepted", signame, sig, h);
+    if (sig == SIGABRT && (handler == SIG_DFL || handler == SIG_IGN)) {
+        LOGI("DexHelper signal(SIGABRT, SIG_DFL/IGN) intercepted -> blocked");
+        return SIG_DFL;
+    }
+    // 阻止 DexHelper 覆盖我们的 SIGILL handler。
+    // DexHelper 通过 tgkill(self, self, SIGILL) 自杀，不依赖自己的 SIGILL handler。
+    // 阻止 DexHelper 覆盖 handler，并由 kill/tgkill/seccomp 拦截最终的 SIGILL 发送。
+    if (sig == SIGILL) {
+        LOGI("DexHelper signal(SIGILL, 0x%lx) blocked → keep our AUTIASP handler", h);
+        return SIG_DFL;
+    }
+    return ::signal(sig, handler);
+}
+static int dh_hooked_execl(const char* path, const char* arg0, ...) {
+    LOGI("DexHelper execl(%s) intercepted -> blocked", path ? path : "null");
+    errno = EPERM;
+    return -1;
+}
+static void dh_hooked_abort() {
+    // Read caller LR — with GOT hook the PLT uses BR (not BL), so LR is still DexHelper's return addr
+    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    uintptr_t dh_bias = gDexHelperBiasCache;
+    if (dh_bias == 0) dh_bias = so_bias(kDexHelperSo);
+    LOGI("DexHelper abort() intercepted -> blocked  LR=DH+0x%lx",
+         (dh_bias ? lr - dh_bias : 0UL));
+
+    // Patch LR target (the "continuation kill" function DexHelper jumps to after abort returns)
+    // LR points at a full function that does JNI Activity.finish() / kill.
+    // Replace its first instruction with RET so it immediately returns harmlessly.
+    if (dh_bias != 0 && lr != 0 && lr > dh_bias && lr < dh_bias + 0x200000UL) {
+        uintptr_t cont_off = lr - dh_bias;
+        uintptr_t patch_page = lr & ~0xFFFUL;
+        if (::mprotect(reinterpret_cast<void*>(patch_page), 0x1000, PROT_READ | PROT_WRITE) == 0) {
+            uint32_t* insn = reinterpret_cast<uint32_t*>(lr);
+            if (*insn != 0xd65f03c0u) {   // not already RET
+                uint32_t old = *insn;
+                *insn = 0xd65f03c0u;       // RET
+                __builtin___clear_cache(reinterpret_cast<char*>(lr),
+                                        reinterpret_cast<char*>(lr + 4));
+                LOGI("DH+0x%lx (abort-cont kill) patched → RET  (old=0x%08x)", cont_off, old);
+            } else {
+                LOGI("DH+0x%lx already RET", cont_off);
+            }
+            ::mprotect(reinterpret_cast<void*>(patch_page), 0x1000, PROT_READ | PROT_EXEC);
+        } else {
+            LOGI("DH+0x%lx mprotect FAILED errno=%d", cont_off, errno);
+        }
+    }
+}
+// __stack_chk_fail：DexHelper 故意破坏栈 canary，让函数 epilogue 触发 __stack_chk_fail。
+// 拦截后直接 RET 返回，避免 abort/pthread_exit 导致主线程死亡。
+//
+// AArch64 编译器通常把 fail 路径布局在 success epilogue 之前：
+//   B.EQ .success_epilogue    ; 如果 canary 匹配
+//   BL   __stack_chk_fail     ; 如果不匹配（noreturn）
+//   .success_epilogue:        ; <- __stack_chk_fail 返回后落到这里
+//   LDP  X29, X30, [SP]
+//   ADD  SP, SP, #N
+//   RET
+//
+// 所以让 __stack_chk_fail 返回（通过 asm ret），DexHelper 函数照样正常 epilogue。
+// naked + ret：DexHelper BLR X8 时 LR = DexHelper epilogue，
+// ret 直接跳到那里，SP 不动，让 DexHelper 函数正常 epilogue 返回。
+// 不能加 LOGI（会改 LR），也不能用 pthread_exit（杀主线程）。
+__attribute__((naked)) static void dh_hooked_stack_chk_fail() {
+    asm volatile("ret");
+}
+static void dh_hooked_exit_u(int code) {
+    LOGI("DexHelper _exit(%d) intercepted -> blocked", code);
+}
+static void dh_hooked_exit(int code) {
+    LOGI("DexHelper exit(%d) intercepted -> blocked", code);
+}
+static int dh_hooked_kill(pid_t pid, int sig) {
+    if ((pid == 0 || pid == ::getpid()) &&
+        (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGILL)) {
+        LOGI("DexHelper kill(%d, sig=%d) intercepted -> blocked", (int)pid, sig);
+        return 0;
+    }
+    return ::kill(pid, sig);
+}
+// malloc 劫持：在 DexHelper 的 GOT 里替换 malloc，用于追踪调用来源
+// 注意：只在 DexHelper 的 GOT 范围内替换，不影响全局 malloc
+static void* dh_hooked_malloc(size_t size) {
+    // 读调用方 LR（x30）以记录 DexHelper 侧 callsite
+    uintptr_t caller = 0;
+#if defined(__aarch64__)
+    asm volatile("mov %0, x30" : "=r"(caller));
+#endif
+    uintptr_t dh = gDexHelperBiasCache;
+    if (dh && caller >= dh && caller < dh + 0x200000UL)
+        LOGI("DH malloc(size=%zu) caller=DH+0x%lx", size, caller - dh);
+    else
+        LOGI("DH malloc(size=%zu) caller=0x%lx", size, caller);
+    return ::malloc(size);
+}
+// ── 过滤 /proc/self/maps 生成 memfd ─────────────────────────────────────
+// 策略：白名单 - 只保留 system/apex/vendor/app自身 路径的行；
+// 其他所有带文件路径的行（如 lsposed/zygisk/frida 等注入库）均过滤掉。
+// 比关键词黑名单更健壮，不受检测库改名影响。
+
+// 判断 maps 一行的 path 字段是否允许通过
+// /proc/self/maps 格式: "address perms offset dev inode   path"
+static bool maps_line_should_pass(const char *line, const char *app_pkg) {
+    // 找到 path 字段（第 6 个字段，inode 之后）
+    const char *p = line;
+    int fields = 0;
+    while (*p && *p != '\n') {
+        while (*p == ' ') ++p;      // 跳过前置空格
+        if (!*p || *p == '\n') break;
+        ++fields;
+        while (*p && *p != ' ' && *p != '\n') ++p;  // 跳过字段内容
+        if (fields == 5) break;
+    }
+    while (*p == ' ') ++p;          // 跳过 inode 后的空格到 path
+    if (!*p || *p == '\n' || *p == '\r') return true;  // 无 path（匿名）→ 保留
+    if (*p == '[') return true;      // [heap]/[stack]/[vdso] → 保留
+    if (*p == '/') {
+        // 白名单：只允许系统和 App 自身路径
+        if (strncmp(p, "/system/", 8) == 0)       return true;
+        if (strncmp(p, "/apex/", 6) == 0)         return true;
+        if (strncmp(p, "/dev/", 5) == 0)          return true;
+        if (strncmp(p, "/proc/", 6) == 0)         return true;
+        if (strncmp(p, "/vendor/", 8) == 0)       return true;
+        if (strncmp(p, "/odm/", 5) == 0)          return true;
+        if (strncmp(p, "/product/", 9) == 0)      return true;
+        if (strncmp(p, "/system_ext/", 12) == 0)  return true;
+        if (strncmp(p, "/linkerconfig/", 14) == 0) return true;
+        if (strncmp(p, "/mnt/", 5) == 0)          return true;
+        if (strncmp(p, "/data/dalvik-cache/", 19) == 0) return true;
+        // App 自身路径（包含包名）
+        if (app_pkg && strstr(p, app_pkg)) return true;
+        // 通用 Android 平台库
+        if (strstr(p, "com.android.")) return true;
+        // 过滤掉所有其他 /data/... 路径（包含注入库）
+        return false;
+    }
+    return true;  // 其他（非 / 开头）→ 保留
+}
+
+static FILE* make_filtered_maps_fd(const char *orig_path) {
+    FILE *orig = ::fopen(orig_path, "r");
+    if (!orig) {
+        LOGW("make_filtered_maps: cannot open %s: %s", orig_path, strerror(errno));
+        return nullptr;
+    }
+    int mfd = (int)syscall(__NR_memfd_create, "filtered_maps", 0 /*flags*/);
+    if (mfd < 0) {
+        ::fclose(orig);
+        LOGW("make_filtered_maps: memfd_create failed: %s", strerror(errno));
+        return nullptr;
+    }
+    // 获取本包名用于白名单
+    static char s_pkg[128] = {};
+    if (s_pkg[0] == '\0') {
+        FILE *cmd = ::fopen("/proc/self/cmdline", "r");
+        if (cmd) {
+            if (::fgets(s_pkg, sizeof(s_pkg), cmd)) {
+                // cmdline 以 \0 分隔字段，取第一个字段
+                for (char *c = s_pkg; *c; ++c) if (*c == ':') { *c = '\0'; break; }
+            }
+            ::fclose(cmd);
+        }
+    }
+    char line[2048];
+    int pass_cnt = 0, block_cnt = 0;
+    while (::fgets(line, sizeof(line), orig)) {
+        if (maps_line_should_pass(line, s_pkg)) {
+            ::write(mfd, line, strlen(line));
+            ++pass_cnt;
+        } else {
+            ++block_cnt;
+            // DEBUG: log what was blocked (first 80 chars of path)
+            LOGI("maps filter BLOCK: %.80s", line + (strrchr(line, ' ') ? (strrchr(line, ' ') - line + 1) : 0));
+        }
+    }
+    ::fclose(orig);
+    LOGI("make_filtered_maps: pass=%d block=%d for %s", pass_cnt, block_cnt, orig_path);
+    ::lseek(mfd, 0, SEEK_SET);
+    FILE *f = ::fdopen(mfd, "r");
+    if (!f) ::close(mfd);
+    return f;
+}
+
+// openat 劫持：追踪 DexHelper 打开的文件
+static int dh_hooked_openat(int dirfd, const char *path, int flags, int mode) {
+    uintptr_t caller = 0;
+#if defined(__aarch64__)
+    asm volatile("mov %0, x30" : "=r"(caller));
+#endif
+    uintptr_t dh = gDexHelperBiasCache;
+    bool in_dh = (dh && caller >= dh && caller < dh + 0x200000UL);
+    if (path) {
+        LOGI("DH openat(path=%.64s) caller=%s+0x%lx",
+             path, in_dh ? "DH" : "?",
+             in_dh ? (caller - dh) : caller);
+    }
+    return ::openat(dirfd, path, flags, mode);
+}
+// fopen 劫持：追踪 DexHelper fopen，并对 /proc/self/maps 返回过滤版本
+static FILE* dh_hooked_fopen(const char *path, const char *mode) {
+    uintptr_t caller = 0;
+#if defined(__aarch64__)
+    asm volatile("mov %0, x30" : "=r"(caller));
+#endif
+    uintptr_t dh = gDexHelperBiasCache;
+    bool in_dh = (dh && caller >= dh && caller < dh + 0x200000UL);
+    if (path) {
+        bool is_proc_maps = (strstr(path, "/proc/") != nullptr) &&
+                            strstr(path, "maps") != nullptr;
+        if (is_proc_maps) {
+            uintptr_t caller_off = in_dh ? (caller - dh) : caller;
+            LOGI("DH fopen(path=%s) → filtered caller=%s+0x%lx",
+                 path, in_dh ? "DH" : "?", caller_off);
+            // 当 DH+0xa6c4c 调用时，log 附近代码以分析 AUTIASP 后的行为
+            if (in_dh && caller_off >= 0xa6c00 && caller_off <= 0xa6d00) {
+                static std::atomic<bool> dumped{false};
+                if (!dumped.exchange(true)) {
+                    // Log 32 instructions starting at the caller's function start area
+                    uintptr_t dump_start = dh + 0xa6b00;
+                    for (int i = 0; i < 48; i++) {
+                        uint32_t insn = *reinterpret_cast<uint32_t*>(dump_start + i * 4);
+                        LOGI("DH[0x%lx+%d] = 0x%08x", caller_off, i*4 - (int)(caller_off - 0xa6b00), insn);
+                    }
+                    // Also dump to /data/data/com.cgbchina.xpt/ (app's own storage)
+                    int fd2 = static_cast<int>(syscall(SYS_openat, AT_FDCWD,
+                        "/data/data/com.cgbchina.xpt/dh_a6c.bin", O_WRONLY|O_CREAT|O_TRUNC, 0666));
+                    if (fd2 < 0) {
+                        fd2 = static_cast<int>(syscall(SYS_openat, AT_FDCWD,
+                            "/sdcard/Download/dh_a6c.bin", O_WRONLY|O_CREAT|O_TRUNC, 0666));
+                    }
+                    if (fd2 >= 0) {
+                        uintptr_t dump_end = dh + 0xa7400;
+                        ::write(fd2, reinterpret_cast<const void*>(dump_start), dump_end - dump_start);
+                        ::close(fd2);
+                        LOGI("DH code dump 0xa6b00-0xa7400 → fd ok");
+                    } else {
+                        LOGI("DH code dump failed: errno=%d", errno);
+                    }
+                }
+            }
+            FILE *filtered = make_filtered_maps_fd(path);
+            if (filtered) return filtered;
+            // fallback：让 DexHelper 读真实 maps（不理想但不会 ENOENT）
+        } else {
+            LOGI("DH fopen(path=%.64s) caller=%s+0x%lx",
+                 path, in_dh ? "DH" : "?",
+                 in_dh ? (caller - dh) : caller);
+            // 对 DexHelper 访问 *.so（尤其 libc.so）返回 NULL：
+            // DexHelper 会加载 libc.so 到 mprotect(EXEC) 的 buffer 里做 shadow-call，
+            // 以此绕过 GOT hook 直接调用真实函数。阻断 fopen 可让整段分析跳过。
+            if (in_dh && path &&
+                (strstr(path, "libc.so") != nullptr ||
+                 strstr(path, "libdvm.so") != nullptr ||
+                 strstr(path, "libart.so") != nullptr)) {
+                LOGI("DH fopen(%.64s) → NULL (block SO analysis)", path);
+                return nullptr;
+            }
+        }
+    }
+    return ::fopen(path, mode);
+}
+
+// ── DexHelper 检测绕过：拦截所有文件 I/O 函数 ──────────────────────────────
+// DexHelper 检测机制：SP 被破坏后，调用文件 I/O（fgets/fread/fscanf/getline），
+// 内部会调用 __sread，其 epilogue 执行 AUTIASP 时因 SP 变更而失败 → SIGILL。
+// 在未 hook 的设备上：SIGILL → 进程崩溃（DexHelper 把这当作"正常"）。
+// 在被 hook 的设备上：我们 patch AUTIASP → 函数正常返回 → DexHelper 检测到我们。
+// 修复：直接在 GOT 层面拦截所有文件 I/O 函数，当调用者在 DexHelper 内时返回"失败"值。
+// 这样 DexHelper 在无需 AUTIASP 触发的情况下就得到了"未 hook"的结果。
+
+using FgetsFn    = char*(*)(char*, int, FILE*);
+using FreadFn    = size_t(*)(void*, size_t, size_t, FILE*);
+using FscanfFn   = int(*)(FILE*, const char*, ...);
+using GetlineFn  = ssize_t(*)(char**, size_t*, FILE*);
+
+static FgetsFn   gOrigFgets   = nullptr;
+static FreadFn   gOrigFread   = nullptr;
+
+// 通用：判断调用者是否在 DexHelper 范围内，并记录
+static bool is_dh_caller(uintptr_t caller, uintptr_t *off_out) {
+    uintptr_t dh = gDexHelperBiasCache;
+    if (dh && caller >= dh && caller < dh + 0x200000UL) {
+        if (off_out) *off_out = caller - dh;
         return true;
     }
     return false;
 }
 
+static char* dh_hooked_fgets(char* s, int size, FILE* stream) {
+    uintptr_t caller = 0;
+#if defined(__aarch64__)
+    asm volatile("mov %0, x30" : "=r"(caller));
+#endif
+    // 用 XPACI X9（scratch 寄存器）剥离 PAC bits，不干扰函数参数寄存器
+    {
+        uintptr_t stripped;
+        asm volatile(
+            "mov x9, %1\n"
+            ".inst 0xDAC143E9\n"   // XPACI X9
+            "mov %0, x9\n"
+            : "=r"(stripped)
+            : "r"(caller)
+            : "x9"
+        );
+        caller = stripped;
+    }
+    caller = untag_ptr(caller);
+    // 无条件日志（仅在 DexHelper 已加载时，避免淹没早期初始化日志）
+    if (gDexHelperBiasCache) {
+        LOGI("GOT-fgets called: caller=0x%lx size=%d dh=0x%lx", caller, size, gDexHelperBiasCache);
+    }
+    uintptr_t off = 0;
+    if (is_dh_caller(caller, &off)) {
+        LOGI("DexHelper fgets(size=%d) from DH+0x%lx → NULL (spoof not-hooked)", size, off);
+        return nullptr;
+    }
+    FgetsFn fn = gOrigFgets;
+    if (!fn) { fn = reinterpret_cast<FgetsFn>(::dlsym(RTLD_DEFAULT, "fgets")); gOrigFgets = fn; }
+    return fn ? fn(s, size, stream) : nullptr;
+}
+
+static size_t dh_hooked_fread(void* ptr, size_t sz, size_t nmemb, FILE* stream) {
+    uintptr_t caller = 0;
+#if defined(__aarch64__)
+    asm volatile("mov %0, x30" : "=r"(caller));
+#endif
+    caller = untag_ptr(caller);
+    uintptr_t off = 0;
+    // 策略：
+    //   - /proc/self/maps 的 FILE* 已由 dh_hooked_fopen 替换为过滤后的 memfd FILE*，
+    //     让真实 fread 读取过滤内容即可。
+    //   - 对 libc.so 等大文件（nmemb > 100000）：返回 nmemb（表面上读取成功）但把
+    //     buffer 清零。这样 ELF magic 是 \x00\x00\x00\x00（无效），DexHelper 无法解析，
+    //     跳过 GOT 完整性检查，不会检测到我们的 GOT hook。
+    //   - 对小 fread（maps 内容读取），传给真实 fread 处理（读到过滤内容）。
+    if (is_dh_caller(caller, &off)) {
+        size_t total_bytes = sz * nmemb;
+        if (total_bytes > 100000UL && ptr != nullptr) {
+            // 大文件（libc.so 等）：清零 buffer，返回成功（nmemb）让 DexHelper 以为读到了
+            // 但 ELF magic 是全零 → 解析失败 → 跳过 GOT 检查
+            ::memset(ptr, 0, total_bytes);
+            LOGI("DexHelper fread(sz=%zu×%zu=%.0f KB) from DH+0x%lx → zeroed+ok", 
+                 sz, nmemb, (double)total_bytes/1024.0, off);
+            return nmemb;
+        }
+        LOGI("DexHelper fread(sz=%zu×%zu) from DH+0x%lx → passthrough (small)", sz, nmemb, off);
+    }
+    FreadFn fn = gOrigFread;
+    if (!fn) { fn = reinterpret_cast<FreadFn>(::dlsym(RTLD_DEFAULT, "fread")); gOrigFread = fn; }
+    return fn ? fn(ptr, sz, nmemb, stream) : 0;
+}
+
+// syscall 劫持：拦截针对自身的 kill/tgkill/exit 系统调用
+static long dh_hooked_syscall(long nr, long a1, long a2, long a3,
+                               long a4, long a5, long a6) {
+    pid_t self = ::getpid();
+    if (nr == __NR_tgkill) {
+        int sig = (int)a3;
+        if ((pid_t)a1 == self &&
+            (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGILL)) {
+            LOGI("DexHelper syscall(tgkill, %ld, %ld, sig=%d) blocked", a1, a2, sig);
+            return 0;
+        }
+    } else if (nr == __NR_kill) {
+        int sig = (int)a2;
+        if (((pid_t)a1 == 0 || (pid_t)a1 == self) &&
+            (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGILL)) {
+            LOGI("DexHelper syscall(kill, %ld, sig=%d) blocked", a1, sig);
+            return 0;
+        }
+    } else if (nr == __NR_exit || nr == __NR_exit_group) {
+        LOGI("DexHelper syscall(exit%s, %ld) blocked",
+             nr == __NR_exit_group ? "_group" : "", a1);
+        return 0;
+    }
+    return ::syscall(nr, a1, a2, a3, a4, a5, a6);
+}
+// sigaction 劫持：防止 DexHelper 把我们的信号 handler 替换成 SIG_DFL
+// 额外：拦截 DexHelper 注册 SIGSEGV/SIGBUS/SIGILL 时，把 handler 存档但不安装，
+// 保持我们自己的 handler 在内核侧生效，防止 DexHelper 通过自触发 SIGSEGV 执行 JNI kill。
+// gDhSigsegvBlocked 已前移到 pthread hook 处
+static struct sigaction gDhOwnSigsegv;   // DexHelper 要安装的 SIGSEGV handler（备用，不实际安装）
+
+// 前向声明：sigaction 钩子内需要 re-assert 我们的 handler
+static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx);
+
+static int dh_hooked_sigaction(int sig, const struct sigaction* act,
+                                struct sigaction* oldact) {
+    if (act) {
+        const char *signame = (sig == SIGILL ? "SIGILL" : sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" : sig == SIGABRT ? "SIGABRT" : "?");
+        uintptr_t handler_addr = (act->sa_flags & SA_SIGINFO) ?
+            reinterpret_cast<uintptr_t>(act->sa_sigaction) :
+            reinterpret_cast<uintptr_t>(act->sa_handler);
+        uintptr_t dh = gDexHelperBiasCache;
+        bool in_dh = (dh && handler_addr >= dh && handler_addr < dh + 0x200000UL);
+        LOGI("DexHelper sigaction(sig=%s/%d, handler=%s+0x%lx, flags=0x%x)",
+             signame, sig,
+             in_dh ? "DH" : "?",
+             in_dh ? (handler_addr - dh) : handler_addr,
+             act->sa_flags);
+    }
+    // 阻止 SIGABRT 重置成 SIG_DFL
+    if (sig == SIGABRT && act && (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN)) {
+        LOGI("DexHelper sigaction(SIGABRT, SIG_DFL/IGN) blocked");
+        if (oldact) ::sigaction(sig, nullptr, oldact);
+        return 0;
+    }
+    // ── 存档 DexHelper 的 SIGSEGV handler（但允许安装，让 DexHelper 认为正常） ───
+    // DexHelper 注册 SIGSEGV handler(DH+0x47e08)。
+    // 策略：允许正常安装（让 DexHelper 通过自检）；通过 Java Activity.finish() 钩子
+    // 在 DexHelper 的 JNI-kill 路径上拦截（DexHelper handler 调用 Activity.finish()）。
+    // gDhSigsegvBlocked 仍然设置为 true 以在 SIGSEGV handler 中启用 null-kill 拦截。
+    if ((sig == SIGSEGV || sig == SIGBUS) && act) {
+        uintptr_t handler_addr = (act->sa_flags & SA_SIGINFO) ?
+            reinterpret_cast<uintptr_t>(act->sa_sigaction) :
+            reinterpret_cast<uintptr_t>(act->sa_handler);
+        uintptr_t dh = gDexHelperBiasCache;
+        bool in_dh = (dh && handler_addr >= dh && handler_addr < dh + 0x200000UL);
+        if (in_dh && sig == SIGSEGV) {
+            gDhSigsegvBlocked.store(true, std::memory_order_release);
+            gDhOwnSigsegv = *act;
+            LOGI("DexHelper sigaction(SIGSEGV, DH+0x%lx) → let install, then re-assert ours",
+                 handler_addr - dh);
+            // 允许 DexHelper 安装其 SIGSEGV handler（否则 DexHelper 感觉异常）
+            int ret = ::sigaction(sig, act, oldact);
+            // 伪造 oldact：让 DexHelper 看到 SIG_DFL（而不是我们的 hook handler），
+            // 避免 DexHelper 通过检查 oldact 的地址来探测 Xposed。
+            if (oldact) {
+                struct sigaction fake_old{};
+                fake_old.sa_handler = SIG_DFL;
+                fake_old.sa_flags   = 0;
+                sigemptyset(&fake_old.sa_mask);
+                *oldact = fake_old;
+                LOGI("DexHelper sigaction(SIGSEGV) oldact spoofed → SIG_DFL");
+            }
+            // 立刻把我们的 handler 覆盖回来，确保下次 SIGSEGV 触发时是我们接手
+            struct sigaction our_sa{};
+            our_sa.sa_sigaction = dexhelper_sigsegv_handler;
+            our_sa.sa_flags     = SA_SIGINFO | SA_ONSTACK;
+            sigemptyset(&our_sa.sa_mask);
+            ::sigaction(SIGSEGV, &our_sa, nullptr);
+            LOGI("DexHelper sigaction(SIGSEGV) → our handler re-asserted");
+            return ret;
+        }
+    }
+    return ::sigaction(sig, act, oldact);
+}
+
+static void patch_dexhelper_got(uintptr_t dh_base) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+
+    LOGI("DexHelper GOT patch: base=0x%lx", dh_base);
+
+    // GOT 在 LOAD1 (-rw-)，通常无需 mprotect；但防御性地确保可写
+    static const uintptr_t kGotOffsets[] = {
+        kDHGotAbort, kDHGotExitU, kDHGotExit, kDHGotKill,
+        kDHGotSyscall, kDHGotSigaction,
+        kDHGotFork, kDHGotSignal, kDHGotExecl,
+    };
+    static const uintptr_t kFnPtrs[] = {
+        (uintptr_t)&dh_hooked_abort,
+        (uintptr_t)&dh_hooked_exit_u,
+        (uintptr_t)&dh_hooked_exit,
+        (uintptr_t)&dh_hooked_kill,
+        (uintptr_t)&dh_hooked_syscall,
+        (uintptr_t)&dh_hooked_sigaction,
+        (uintptr_t)&dh_hooked_fork,
+        (uintptr_t)&dh_hooked_signal,
+        (uintptr_t)&dh_hooked_execl,
+    };
+    static const char* kNames[] = {
+        "abort", "_exit", "exit", "kill", "syscall", "sigaction",
+        "fork", "signal", "execl",
+    };
+    int patched = 0;
+    for (int i = 0; i < 9; i++) {
+        auto* p = reinterpret_cast<uintptr_t*>(dh_base + kGotOffsets[i]);
+        // 确保页面可写
+        uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t)0xFFF;
+        ::mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE);
+        uintptr_t old_val = *p;
+        *p = kFnPtrs[i];
+        LOGI("  DH GOT[%s] 0x%lx: 0x%lx -> 0x%lx", kNames[i],
+             kGotOffsets[i], old_val, kFnPtrs[i]);
+        patched++;
+    }
+    // ── 动态扫描并替换 __stack_chk_fail ──────────────────────────────────────
+    // DexHelper 故意破坏栈 canary，让 __stack_chk_fail 在函数 epilogue 被调用来自杀。
+    // 我们不知道其固定 GOT offset，改为扫描 DexHelper 整个 GOT 区域（已知 ~0xE6240–0xEB400），
+    // 找到 real___stack_chk_fail 的地址并替换为我们的 no-op 版本。
+    {
+        void *real_scf = ::dlsym(RTLD_DEFAULT, "__stack_chk_fail");
+        if (real_scf) {
+            uintptr_t real_scf_addr = reinterpret_cast<uintptr_t>(real_scf);
+            // GOT 在 ~0xE6000 - 0x108000 范围内（LOAD1 segment vaddr+vsize）
+            static constexpr uintptr_t kGotScan0 = 0xE0000UL;
+            static constexpr uintptr_t kGotScan1 = 0x108000UL;
+            uintptr_t *gstart = reinterpret_cast<uintptr_t*>(dh_base + kGotScan0);
+            uintptr_t *gend   = reinterpret_cast<uintptr_t*>(dh_base + kGotScan1);
+            // make scan range writable page-by-page (avoid gaps between ELF segments)
+            for (uintptr_t pg = (dh_base + kGotScan0) & ~0xFFFUL;
+                 pg < dh_base + kGotScan1; pg += 0x1000) {
+                ::mprotect(reinterpret_cast<void*>(pg), 0x1000, PROT_READ | PROT_WRITE);
+            }
+            int scf_count = 0;
+            for (uintptr_t *p2 = gstart; p2 < gend; ++p2) {
+                uintptr_t pg_addr = reinterpret_cast<uintptr_t>(p2) & ~0xFFFUL;
+                // Skip pages that weren't made writable (unmapped gaps)
+                if (::mprotect(reinterpret_cast<void*>(pg_addr), 0x1000, PROT_READ | PROT_WRITE) != 0) {
+                    // Skip to next page
+                    p2 = reinterpret_cast<uintptr_t*>(pg_addr + 0x1000) - 1;
+                    continue;
+                }
+                if (*p2 == real_scf_addr) {
+                    uintptr_t off = reinterpret_cast<uintptr_t>(p2) - dh_base;
+                    LOGI("  DH GOT[__stack_chk_fail] 0x%lx: patched", off);
+                    *p2 = reinterpret_cast<uintptr_t>(&dh_hooked_stack_chk_fail);
+                    ++scf_count;
+                }
+            }
+            if (scf_count == 0) {
+                LOGW("  DH GOT[__stack_chk_fail] not found in 0x%lx-0x%lx (real=0x%lx)",
+                     kGotScan0, kGotScan1, real_scf_addr);
+            }
+        }
+    }
+    // ── 扫描 malloc/openat/fopen 等用于追踪 DexHelper 检测行为 ─────────
+    {
+        const struct { const char *name; uintptr_t hook; } kScanExtra[] = {
+            { "malloc",  reinterpret_cast<uintptr_t>(&dh_hooked_malloc) },
+            { "openat",  reinterpret_cast<uintptr_t>(&dh_hooked_openat) },
+            { "fopen",   reinterpret_cast<uintptr_t>(&dh_hooked_fopen) },
+            // fgets/fread 是 DexHelper 检测 hook 的核心函数：SP 破坏 + 函数能否正常返回
+            { "fgets",   reinterpret_cast<uintptr_t>(&dh_hooked_fgets) },
+            { "fread",   reinterpret_cast<uintptr_t>(&dh_hooked_fread) },
+            // 覆盖 fortified 版本和其他变体
+            { "__fgets_chk",   reinterpret_cast<uintptr_t>(&dh_hooked_fgets) },
+            { "__fread_chk",   reinterpret_cast<uintptr_t>(&dh_hooked_fread) },
+        };
+        static constexpr uintptr_t kGotScan0b = 0xE0000UL;
+        static constexpr uintptr_t kGotScan1b = 0x108000UL;
+        // 确保扫描区域可写（逐页 mprotect，跳过未映射的间隙）
+        for (uintptr_t pg2 = (dh_base + kGotScan0b) & ~0xFFFUL;
+             pg2 < dh_base + kGotScan1b; pg2 += 0x1000) {
+            ::mprotect(reinterpret_cast<void*>(pg2), 0x1000, PROT_READ | PROT_WRITE);
+        }
+        uintptr_t *gs2 = reinterpret_cast<uintptr_t*>(dh_base + kGotScan0b);
+        uintptr_t *ge2 = reinterpret_cast<uintptr_t*>(dh_base + kGotScan1b);
+        for (auto &e : kScanExtra) {
+            void *real_fn = ::dlsym(RTLD_DEFAULT, e.name);
+            if (!real_fn) continue;
+            uintptr_t real_addr = reinterpret_cast<uintptr_t>(real_fn);
+            int cnt = 0;
+            for (uintptr_t *p3 = gs2; p3 < ge2; ++p3) {
+                uintptr_t pg3 = reinterpret_cast<uintptr_t>(p3) & ~0xFFFUL;
+                if (::mprotect(reinterpret_cast<void*>(pg3), 0x1000, PROT_READ | PROT_WRITE) != 0) {
+                    p3 = reinterpret_cast<uintptr_t*>(pg3 + 0x1000) - 1;
+                    continue;
+                }
+                if (*p3 == real_addr) {
+                    uintptr_t off = reinterpret_cast<uintptr_t>(p3) - dh_base;
+                    LOGI("  DH GOT[%s] 0x%lx: hooked for tracing", e.name, off);
+                    *p3 = e.hook;
+                    ++cnt;
+                }
+            }
+            if (cnt == 0)
+                LOGW("  DH GOT[%s] not found in scan range (real=0x%lx)", e.name, real_addr);
+        }
+    }
+    LOGI("DexHelper GOT patch done: %d entries patched (fork/kill/abort/syscall/sigaction/execl)", patched);
+}
+
+// forward decl for gOrigMprotect (defined later in hooked_mprotect section)
+using MprotectFnFwd = int (*)(void*, size_t, int);
+static MprotectFnFwd gOrigMprotectFwd = nullptr;  // set in hooked_mprotect init
+// forward decl for uninstall_mprotect_hook (defined later)
+static void uninstall_mprotect_hook();
+
 // 建行壳把 JNI_OnLoad 的返回地址留在帧里，再 BR 到未对齐地址触发 SIGBUS。
 // 帧上的 lr 是调用点的下一条，跳回去等于没走自毁。
+// 关键：未对齐地址处通常是 DexHelper 自己要执行的 LDR 指令，
+// 我们需要模拟执行它，否则目标寄存器保持垃圾值，后续代码会崩溃。
 static bool try_skip_unaligned_branch(ucontext_t *uc) {
     uintptr_t fp = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[29]));
     if (fp < 0x10000 || (fp & 0xF) != 0) return false;
@@ -1837,11 +2538,300 @@ static bool try_skip_unaligned_branch(ucontext_t *uc) {
     uintptr_t cont = untag_ptr(static_cast<uintptr_t>(saved));
     uintptr_t pc = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.pc));
     if (cont < 0x10000 || (cont & 3u) != 0 || cont == pc) return false;
-    uint32_t ins = 0;
-    if (!safe_read_bytes(cont, &ins, sizeof(ins))) return false;
+
+    // ── 计算 DexHelper 基址并立即 patch GOT 拦截 abort/kill/_exit/syscall ────
+    // cont 是 ELF vaddr 0x831c 在 runtime 的位置（固定值，实测确认）
+    static constexpr uintptr_t kContElfOff = 0x831cUL;
+    if (cont >= kContElfOff) {
+        uintptr_t dh_base = cont - kContElfOff;
+        // 存入缓存供其他地方使用
+        if (gDexHelperBiasCache == 0) gDexHelperBiasCache = dh_base;
+        patch_dexhelper_got(dh_base);
+    }
+
+    uint32_t cont_ins = 0;
+    if (!safe_read_bytes(cont, &cont_ins, sizeof(cont_ins))) return false;
+
+    // ── 模拟未对齐地址处的指令 ─────────────────────────────────────────
+    // DexHelper 在未对齐处放置真实指令（通常是 LDR Xt, [Xn, #imm] 或 STR），
+    // 通过 SIGBUS 触发我们的 handler；若我们不执行它，目标寄存器保留垃圾值，
+    // 后续代码会将其视为 null 而崩溃（实测: LDR x8,[x27,#0x3F8] → x8→null deref）。
+    uint32_t unaligned_ins = 0;
+    if (safe_read_bytes(pc, &unaligned_ins, sizeof(unaligned_ins))) {
+        // 64-bit LDR unsigned offset: (ins & 0xFFC00000) == 0xF9400000
+        // 编码: size=11, V=1, opc=01, imm12, Rn, Rt
+        if ((unaligned_ins & 0xFFC00000u) == 0xF9400000u) {
+            int rt     = static_cast<int>(unaligned_ins & 0x1Fu);
+            int rn     = static_cast<int>((unaligned_ins >> 5) & 0x1Fu);
+            uint32_t imm12  = (unaligned_ins >> 10) & 0xFFFu;
+            uint64_t offset = static_cast<uint64_t>(imm12) * 8u;
+            uintptr_t base  = (rn == 31)
+                ? static_cast<uintptr_t>(uc->uc_mcontext.sp)
+                : untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[rn]));
+            uint64_t value = 0;
+            if (base > 0x10000u && safe_read_bytes(base + offset, &value, sizeof(value))) {
+                uc->uc_mcontext.regs[rt] = static_cast<__u64>(value);
+                LOGI("unaligned branch skip: emulated LDR x%d,[x%d,#0x%lx]=0x%lx pc=0x%lx->0x%lx",
+                     rt, rn, static_cast<unsigned long>(offset),
+                     static_cast<unsigned long>(value), pc, cont);
+            } else {
+                LOGI("unaligned branch skip: LDR x%d,[x%d,#0x%lx] base=0x%lx FAIL -> keep x%d=0x%lx",
+                     rt, rn, static_cast<unsigned long>(offset),
+                     static_cast<unsigned long>(base), rt,
+                     static_cast<unsigned long>(uc->uc_mcontext.regs[rt]));
+            }
+        }
+        // 32-bit LDR unsigned offset: (ins & 0xFFC00000) == 0xB9400000
+        else if ((unaligned_ins & 0xFFC00000u) == 0xB9400000u) {
+            int rt     = static_cast<int>(unaligned_ins & 0x1Fu);
+            int rn     = static_cast<int>((unaligned_ins >> 5) & 0x1Fu);
+            uint32_t imm12  = (unaligned_ins >> 10) & 0xFFFu;
+            uint64_t offset = static_cast<uint64_t>(imm12) * 4u;
+            uintptr_t base  = (rn == 31)
+                ? static_cast<uintptr_t>(uc->uc_mcontext.sp)
+                : untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[rn]));
+            uint32_t value32 = 0;
+            if (base > 0x10000u && safe_read_bytes(base + offset, &value32, sizeof(value32))) {
+                uc->uc_mcontext.regs[rt] = static_cast<__u64>(value32);
+                LOGI("unaligned branch skip: emulated LDR w%d,[x%d,#0x%lx]=0x%x pc=0x%lx->0x%lx",
+                     rt, rn, static_cast<unsigned long>(offset), value32, pc, cont);
+            }
+        }
+    }
+
+    // 打印 continuation 处的运行时指令（DexHelper 代码在文件里是加密的）
+    {
+        uintptr_t x27 = static_cast<uintptr_t>(uc->uc_mcontext.regs[27]);
+        uint64_t slot_val = 0;
+        safe_read_bytes(x27 + 0x3F8, &slot_val, sizeof(slot_val));
+        // 记录更多寄存器和 GOT 状态以分析检测机制
+        uintptr_t x20_val = static_cast<uintptr_t>(uc->uc_mcontext.regs[20]);
+        uintptr_t x19_val = static_cast<uintptr_t>(uc->uc_mcontext.regs[19]);
+        uintptr_t x0_val  = static_cast<uintptr_t>(uc->uc_mcontext.regs[0]);
+        LOGI("unaligned branch: cont=0x%lx x27=0x%lx [x27+0x3F8]=0x%lx x20=0x%lx x19=0x%lx",
+             cont, x27, static_cast<unsigned long>(slot_val), x20_val, x19_val);
+        // 检查 GOT 是否被 DexHelper 恢复（anti-tamper 机制）
+        if (gDexHelperBiasCache != 0) {
+            uintptr_t dh_base2 = gDexHelperBiasCache;
+            uintptr_t *got_abort = reinterpret_cast<uintptr_t*>(dh_base2 + 0xe9da8UL);
+            uintptr_t *got_kill  = reinterpret_cast<uintptr_t*>(dh_base2 + 0xea858UL);
+            uintptr_t got_abort_v = 0, got_kill_v = 0;
+            safe_read_bytes(reinterpret_cast<uintptr_t>(got_abort), &got_abort_v, sizeof(got_abort_v));
+            safe_read_bytes(reinterpret_cast<uintptr_t>(got_kill),  &got_kill_v,  sizeof(got_kill_v));
+            LOGI("unaligned branch: GOT abort=0x%lx kill=0x%lx (our_mod=0x%lx)",
+                 got_abort_v, got_kill_v, static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(&dh_hooked_abort)));
+        }
+
+        // ── 若 [x27+0x3F8] == 0，DexHelper 在 SIGBUS 前执行了 STR XZR,[X27,#0x3F8] ──
+        // 该指令是 DexHelper 检测 Xposed 后的自杀路径：清零 context pointer，
+        // 使得 continuation 在 LDR X8,[X27,#0x3F8] 后立即以 X8=0 崩溃。
+        // 修复方式：在 SIGBUS handler 里向后扫描 pc 附近，找到 STR XZR 并 NOP 掉，
+        // 然后把 PC 重置到 STR XZR 的位置重新执行（这次 NOP，slot 不会被清零）。
+        // 目标指令编码：
+        //   0xF901FF7F = STR XZR,[X27,#0x3F8]
+        //   0xF901FB7F = STR XZR,[X27,#0x3F0]
+        //   0xF901FF9F = STR XZR,[X28,#0x3F8]
+        if (slot_val == 0) {
+            // [X27+0x3F8] == 0：DexHelper 检测到 Xposed 时跳过了 context 写入（slot 从未被设置）
+            // 策略：用 x20（DexHelper 自身 context struct ptr，ELF data 区）填充该 slot
+            // 实验发现：SIGBUS 时 x20 始终指向 DexHelper 内部状态结构（ELF offset ~0xF2000）
+            // 这让 cont 处的 LDR X8,[X27,#0x3F8] 能读到有效 context，不再 null deref
+            static std::atomic<bool> slot_restore_done{false};
+            if (!slot_restore_done.load(std::memory_order_acquire) && x20_val >= 0x10000UL) {
+                // x20 应该是 DexHelper data 段里的 context 结构，验证一下可读性
+                uint32_t probe = 0;
+                bool x20_ok = safe_read_bytes(x20_val, &probe, sizeof(probe));
+                LOGI("unaligned branch: slot=0, try x20=0x%lx probe=0x%x ok=%d",
+                     x20_val, probe, (int)x20_ok);
+                if (x20_ok) {
+                    // 把 x20 写入 [X27+0x3F8]，让 cont 代码读到非 null context
+                    uintptr_t *slot_ptr = reinterpret_cast<uintptr_t*>(x27 + 0x3F8UL);
+                    *slot_ptr = x20_val;
+                    // cont 的 LDR W8,[X8,#0x18] 读取 context 的第三个字段（偏移 0x18）
+                    // 若该字段为 0，CBZ W8 分支到 0xa4 (自杀路径)。
+                    // 在 BSS（全零）context 上，[x20+0x18] = 0。
+                    // 把它设成非零（1）让 CBZ 不跳转，走正常路径。
+                    // 同时 [x20+0] 是 W27 的来源，用 1 表示"已初始化"
+                    uint32_t *ctx_w0  = reinterpret_cast<uint32_t*>(x20_val + 0x0UL);
+                    uint32_t *ctx_w18 = reinterpret_cast<uint32_t*>(x20_val + 0x18UL);
+                    // 确保 context 页面可写
+                    uintptr_t ctx_page = x20_val & ~0xFFFUL;
+                    if (gOrigMprotectFwd) {
+                        gOrigMprotectFwd(reinterpret_cast<void*>(ctx_page), 0x2000,
+                                         PROT_READ | PROT_WRITE);
+                    }
+                    uint32_t old_w0 = 0, old_w18 = 0;
+                    safe_read_bytes(x20_val + 0,    &old_w0,  sizeof(old_w0));
+                    safe_read_bytes(x20_val + 0x18, &old_w18, sizeof(old_w18));
+                    if (old_w18 == 0) {
+                        *ctx_w18 = 1;  // 非零：让 CBZ W8 不触发自杀路径
+                        LOGI("unaligned branch: set [x20+0x18]=1 (was 0, patch CBZ suicide)");
+                    }
+                    if (old_w0 == 0) {
+                        *ctx_w0 = 1;  // 非零：W27 初始值
+                        LOGI("unaligned branch: set [x20+0x0]=1 (was 0)");
+                    }
+                    // ── cont+018: LDR X20, [adrp_x20, #0xE20] ───────────────
+                    // cont+004 = ADRP X9, ...; cont+008 = ADRP X20, ...
+                    // cont+018 LDR X20, [X20, #0xE20] 中的 X20 是由 ADRP 计算的，
+                    // 而非 SIGBUS 时 uc 里的 original X20（已被 ADRP 覆盖）。
+                    // 因此必须先模拟 ADRP 获得 adrp_x20，再修 [adrp_x20+0xE20]。
+                    {
+                        uint32_t adrp_ins = 0;
+                        uintptr_t adrp_x20 = 0;
+                        // 读 cont+008 处的 ADRP X20 指令
+                        if (safe_read_bytes(cont + 8, &adrp_ins, sizeof(adrp_ins))) {
+                            // ADRP 识别：bits[31]=1, bits[28:24]=10000, bits[4:0]=Rd=20
+                            bool is_adrp = (adrp_ins >> 31) == 1 &&
+                                           ((adrp_ins >> 24) & 0x1F) == 0x10 &&
+                                           (adrp_ins & 0x1F) == 20;
+                            if (is_adrp) {
+                                uintptr_t pc_page = (cont + 8) & ~0xFFFULL;
+                                // immlo = bits[30:29]
+                                int64_t immlo = (int64_t)((adrp_ins >> 29) & 3);
+                                // immhi = bits[23:5]
+                                int64_t immhi = (int64_t)((adrp_ins >> 5) & 0x7FFFF);
+                                int64_t imm21 = (immhi << 2) | immlo;
+                                // 有符号扩展 21 位
+                                if (imm21 & (1LL << 20))
+                                    imm21 |= ~((1LL << 21) - 1LL);
+                                adrp_x20 = (uintptr_t)((int64_t)pc_page + (imm21 << 12));
+                                LOGI("unaligned branch: ADRP X20 → 0x%lx (pc_page=0x%lx imm21=0x%llx)",
+                                     adrp_x20, pc_page, (long long)imm21);
+                            } else {
+                                LOGW("unaligned branch: cont+8 ins=0x%x not ADRP X20, fallback to x20_val",
+                                     adrp_ins);
+                                adrp_x20 = x20_val;  // fallback
+                            }
+                        } else {
+                            adrp_x20 = x20_val;  // fallback
+                        }
+
+                        // 修复 [adrp_x20 + 0xE20]：DexHelper 内部模块结构指针
+                        auto mprotect_safe = [&](uintptr_t addr, size_t len, int prot) {
+                            uintptr_t pg = addr & ~0xFFFUL;
+                            if (gOrigMprotectFwd)
+                                gOrigMprotectFwd(reinterpret_cast<void*>(pg), len, prot);
+                            else
+                                ::mprotect(reinterpret_cast<void*>(pg), len, prot);
+                        };
+                        mprotect_safe(adrp_x20 + 0xE20UL, 0x2000, PROT_READ | PROT_WRITE);
+
+                        uintptr_t *e20_ptr =
+                            reinterpret_cast<uintptr_t*>(adrp_x20 + 0xE20UL);
+                        uintptr_t old_e20 = *e20_ptr;
+                        if (old_e20 == 0) {
+                            // 自引用：new X20 = adrp_x20
+                            *e20_ptr = adrp_x20;
+                            LOGI("unaligned branch: set [adrp_x20+0xE20]=adrp_x20=0x%lx (was 0)",
+                                 adrp_x20);
+                        }
+                        // [new_x20 + 2] 必须为 0x31（magic byte）
+                        uintptr_t new_x20 = *e20_ptr;
+                        mprotect_safe(new_x20 + 2, 0x1000, PROT_READ | PROT_WRITE);
+                        uint8_t *magic_ptr = reinterpret_cast<uint8_t*>(new_x20 + 2);
+                        uint8_t old_magic = *magic_ptr;
+                        if (old_magic != 0x31) {
+                            *magic_ptr = 0x31;
+                            LOGI("unaligned branch: set [new_x20+2]=0x31 (was 0x%x) @0x%lx",
+                                 old_magic, new_x20 + 2);
+                        }
+                    }
+                    LOGI("unaligned branch: restored [x27+0x3F8] = x20 = 0x%lx w0=%u w18=%u",
+                         x20_val, *ctx_w0, *ctx_w18);
+                    slot_restore_done.store(true, std::memory_order_release);
+                } else {
+                    LOGW("unaligned branch: x20=0x%lx not readable, slot stays 0", x20_val);
+                }
+            }
+            // 卸载 mprotect hook（不再需要）
+            uninstall_mprotect_hook();
+        }
+    }
+    // ── NOP out suicide instructions in cont + pre-SIGBUS areas ────────────────
+    // DexHelper 两阶段自杀机制（cont 区域和 SIGBUS 触发前指令中均可能存在）：
+    //  1. SVC #0：inline syscall 自杀（0xD4000001）
+    //  2. STR/STP XZR to SP/X29：故意零化栈 canary → __stack_chk_fail → exit(127)
+    //
+    // ★ DexHelper 页面是 EXEC-only；必须先无条件 mprotect 加 READ|WRITE，才能读写。
+    //   safe_read_bytes 对 EXEC-only 页面会失败，不能用它做预扫描。
+    {
+        static constexpr uint32_t kNop = 0xD503201Fu;
+
+        auto is_suicide_ins = [](uint32_t ins) -> bool {
+            if (ins == 0xD4000001u) return true;          // SVC #0
+            uint32_t m = ins & 0xFF0000FFu;
+            if (m == 0xF90000FFu || m == 0xF90000BFu ||
+                m == 0xB90000FFu || m == 0xB90000BFu) return true;
+            uint32_t s = ins & 0xFFC003FFu;
+            if (s == 0xA90003FFu || s == 0xA90003BFu) return true;
+            return false;
+        };
+
+        // 无条件 mprotect 一段区域为 RWX，扫描 NOP，然后恢复 RX
+        auto patch_region = [&](uintptr_t start, int n_insns, const char *label) {
+            if (start < 0x10000UL || (start & 3u)) return;
+            uintptr_t page_s = start & ~0xFFFUL;
+            size_t    page_l = 0x4000UL;  // 覆盖 4 页
+
+            auto do_mp = [&](int prot) {
+                if (gOrigMprotectFwd)
+                    gOrigMprotectFwd(reinterpret_cast<void *>(page_s), page_l, prot);
+                else
+                    ::mprotect(reinterpret_cast<void *>(page_s), page_l, prot);
+            };
+            do_mp(PROT_READ | PROT_WRITE | PROT_EXEC);
+
+            uint32_t *cp = reinterpret_cast<uint32_t *>(start);
+            int svc_cnt = 0, str_cnt = 0;
+            for (int i = 0; i < n_insns; ++i) {
+                uint32_t ins = cp[i];
+                if (!is_suicide_ins(ins)) continue;
+                bool is_svc = (ins == 0xD4000001u);
+                cp[i] = kNop;
+                LOGI("NOP'd %s at %s+0x%x (0x%lx) orig=0x%08x",
+                     is_svc ? "SVC#0" : "canary-corrupt",
+                     label, i * 4, start + (uintptr_t)(i * 4), ins);
+                if (is_svc) ++svc_cnt; else ++str_cnt;
+            }
+            __builtin___clear_cache(reinterpret_cast<char *>(page_s),
+                                    reinterpret_cast<char *>(page_s) + page_l);
+            do_mp(PROT_READ | PROT_EXEC);
+            if (svc_cnt || str_cnt)
+                LOGI("patch %s: SVC=%d canary=%d", label, svc_cnt, str_cnt);
+        };
+
+        // helper: dump raw instructions for diagnosis (first 20 insns)
+        auto dump_region = [&](uintptr_t start, int n, const char *label) {
+            if (start < 0x10000UL) return;
+            uintptr_t pg = start & ~0xFFFUL;
+            if (gOrigMprotectFwd)
+                gOrigMprotectFwd(reinterpret_cast<void*>(pg), 0x4000, PROT_READ|PROT_EXEC);
+            uint32_t *p = reinterpret_cast<uint32_t*>(start);
+            for (int i = 0; i < n && i < 20; i += 4) {
+                LOGI("DUMP %s+%03x: %08x %08x %08x %08x", label,
+                     i*4, p[i], p[i+1], p[i+2], p[i+3]);
+            }
+        };
+
+        // ① cont 区域前 80 条指令（320 bytes）
+        patch_region(cont, 80, "cont");
+        // 额外 dump 以便分析（若前次没找到 canary）
+        dump_region(cont, 80, "cont");
+
+        // ② pc 附近向前 128 字节（canary 破坏通常在 SIGBUS 触发前）
+        {
+            uintptr_t scan_start = ((pc & ~3uL) >= 128uL) ? ((pc & ~3uL) - 128uL) : 0uL;
+            if (scan_start >= 0x10000UL) {
+                patch_region(scan_start, 64, "pre-sigbus");
+                dump_region(scan_start, 64, "pre-sig");
+            }
+        }
+    }
+
     uc->uc_mcontext.pc = cont;
     uc->uc_mcontext.regs[30] = cont;
-    LOGI("unaligned branch skip: pc=0x%lx -> 0x%lx ins=0x%x", pc, cont, ins);
+    LOGI("unaligned branch skip: pc=0x%lx -> 0x%lx ins=0x%x", pc, cont, cont_ins);
     return true;
 }
 
@@ -1851,6 +2841,16 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
     uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
     pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
     bool is_main = (gMainTid != 0 && tid == gMainTid);
+
+    // ─── 早期诊断日志（SIGSEGV / SIGBUS）────────────────────────────────────
+    if (sig == SIGSEGV || sig == SIGBUS) {
+        uintptr_t dh_b = gDexHelperBiasCache;
+        bool in_dh = (dh_b != 0 && pc >= dh_b && pc < dh_b + 0x200000UL);
+        LOGI("HANDLER-ENTER sig=%d code=%d fault=0x%lx pc=0x%lx(%s) tid=%d dh=0x%lx",
+             sig, info->si_code, fault_addr, pc,
+             in_dh ? "DH" : "other",
+             (int)tid, dh_b);
+    }
 
     // ─── 进程过滤：Zygote 继承的 handler 只在目标包进程中生效 ───────────────
     // gProcessIsTarget == -1 意味着 handler 是从 Zygote 继承的，本进程尚未检查。
@@ -1881,39 +2881,212 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             if (in_sco) {
                 uintptr_t ret = gSetClassLoaderReturn;
                 uintptr_t poff_sco = pc - ab_ill;
-
-                // AUTIASP (+84) 时 LDP X29,X30,[SP],#32 已运行（SCO+80），SP 已恢复；
-                // 比 +84 早时 LDP 还未运行，SCO 帧还在，需要加 32。
-                if (poff_sco < 0x896394UL - 0x896340UL) {
-                    uc->uc_mcontext.sp = uc->uc_mcontext.sp + 32;
+                // ─── 修正 SP：
+                // suicide resume 恢复的 SP 来自 DexHelper 崩溃帧，可能比 LoadNativeLibrary
+                // 的帧 SP 低若干字节。通过从 gSetClassLoaderReturn 向前扫描找 PACIASP（函数起始），
+                // ─── 修正 SP：
+                // gLNLSPFromX29Offset 是设置 gSetClassLoaderReturn 时扫 prologue 缓存的
+                // "ADD x29, SP, #N" 中的 N，用 x29 - N 重建 LoadNativeLibrary 的帧 SP。
+                uintptr_t x29_now = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+                uint32_t lnl_off = gLNLSPFromX29Offset;
+                uintptr_t corrected_sp = 0;
+                if (lnl_off > 0 && lnl_off < 0x1000 && x29_now > 0x10000) {
+                    corrected_sp = x29_now - lnl_off;
+                    LOGI("SecNeo SCO SP fix: fp=0x%lx N=0x%x corrected_sp=0x%lx (was 0x%lx)",
+                         x29_now, lnl_off,
+                         static_cast<unsigned long>(corrected_sp),
+                         static_cast<unsigned long>(uc->uc_mcontext.sp));
                 }
-                // 此时 uc->sp == LNL 局部 SP（SUB SP,SP,#0x130 之后）
-                uintptr_t lnl_sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
-
-                // ── 恢复 LNL 被 DexHelper 清零的帧寄存器 ──────────────────────
-                // LNL+32: ADD X29, SP, #0xD0  → fp = SP + 0xD0
-                uc->uc_mcontext.regs[29] = lnl_sp + 0xD0UL;
-
-                // LNL+36: MRS X22, TPIDR_EL0  → x22 = 线程 TLS 指针
-                uintptr_t tls_ill = 0;
-                asm volatile("mrs %0, tpidr_el0" : "=r"(tls_ill));
-                if (tls_ill) {
-                    uc->uc_mcontext.regs[22] = tls_ill;
-
-                    // LNL+68: STUR X8,[X29,#-16]  → canary 存在 [SP+0xC0]
-                    // 验证失败原因：DexHelper 清零了该槽位 → SIGABRT (stack_chk_fail)
-                    uintptr_t canary_slot = lnl_sp + 0xC0UL;
-                    uint64_t canary_val = 0;
-                    if (safe_read_bytes(tls_ill + 0x28, &canary_val, 8) && canary_val) {
-                        *reinterpret_cast<volatile uint64_t *>(canary_slot) = canary_val;
-                        LOGI("SecNeo SIGILL: restored x29=0x%lx x22=0x%lx canary=0x%lx at [sp+0xC0]=0x%lx",
-                             lnl_sp + 0xD0UL, tls_ill, canary_val, canary_slot);
-                    }
-                }
-
                 LOGI("SecNeo SIGILL in SCO: jump to ret=0x%lx (pc_off=0x%lx)",
                      ret, poff_sco);
                 uc->uc_mcontext.pc = ret;
+                if (corrected_sp > 0x10000) {
+                    uc->uc_mcontext.sp = corrected_sp;
+                } else {
+                    // 兜底：LDP 未运行时补偿 SetClassLoaderOverride 的 32 字节帧
+                    if (poff_sco < 0x896394UL - 0x896340UL) {
+                        uc->uc_mcontext.sp = uc->uc_mcontext.sp + 32;
+                    }
+                }
+                return;
+            }
+        }
+        // ─── 第二层 AUTIASP：LoadNativeLibrary（或 ART 其他函数）自身的 AUTIASP ───
+        // 场景：我们通过信号跳到 LoadNativeLibrary BLR 时，SP 是 DexHelper 层的，
+        // 和 LoadNativeLibrary 建帧时 PACIASP 记录的 SP 不同。
+        // 函数 epilogue 执行 AUTIASP 时用错误 SP 验证 x30 → ILL_ILLOPN。
+        // 修复：strip PAC 高位 from x30，跳过该 AUTIASP 指令（pc+4），
+        //      后续 RET (0xD65F03C0) 用 clean x30 安全跳回 LoadNativeLibrary 的调用方。
+        if (is_main && ab_ill != 0 && gMainSuicideTries > 0 && addr_in_libart(pc)
+                && info != nullptr && info->si_code == ILL_ILLOPN) {
+            uintptr_t raw_lr_art = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+            uintptr_t stripped_lr = raw_lr_art;
+#if defined(__aarch64__)
+            {
+                register uintptr_t _lr asm("x0") = raw_lr_art;
+                asm volatile(".inst 0xDAC143E0\n"  // XPACI X0
+                             : "+r"(_lr));
+                stripped_lr = _lr;
+            }
+#else
+            stripped_lr = raw_lr_art & 0x0000FFFFFFFFFFFFull;
+#endif
+            uintptr_t poff_ill = pc - ab_ill;
+            LOGI("SecNeo AUTIASP fail in ART epilog: pc_off=0x%lx lr→0x%lx, strip+skip",
+                 poff_ill, stripped_lr);
+            uc->uc_mcontext.regs[30] = stripped_lr;
+            uc->uc_mcontext.pc = pc + 4;
+            return;
+        }
+        // ── 更宽的 AUTIASP 处理：覆盖 libc 等系统库 ───────────────────────────
+        // DexHelper watchdog 被 patch 为返回 0 后，调用链里的栈可能未对齐，
+        // 导致 libc/__sread/scudo 等函数的 epilogue AUTIASP 签名不匹配 → SIGILL ILL_ILLOPN。
+        // 只要在 DexHelper bypass 激活期间（gMainSuicideTries > 0），且 PC 不在我们的代码里，
+        // 就 strip PAC 并跳过 AUTIASP，避免进程被 crash handler 杀死。
+        // ── 更宽的 AUTIASP 处理：覆盖 DexHelper 加载后的所有 PAC 失败 ────────
+        // 当 DexHelper 已被加载和 patch（gDexHelperBiasCache != 0 或 gPatchedIsHooked），
+        // 其运行时 watchdog 代码可能以非对齐 SP 调用 libc 函数，导致 AUTIASP 失败。
+        // gMainSuicideTries 在未触发 SIGBUS 时仍为 0，所以不能用它作为条件。
+        // 只要 DexHelper 被 patch 过（gDexHelperBiasCache 非零），就处理 AUTIASP 失败。
+        // ── AUTIASP 失败：用 XPACI X30 原地替换 ──────────────────────────────
+        // DexHelper watchdog 在调用 malloc/libc 函数时 SP/PAC-key 状态异常，
+        // 导致这些函数 epilogue 的 AUTIASP 验证失败（ILL_ILLOPN）。
+        // 策略：将失败处的 AUTIASP（0xD50323BF）原地 patch 为 XPACI X30（0xDAC143FE）。
+        // XPACI X30 仅剥离 PAC 位、不做验证，之后 RET 可正确跳回原始 LR。
+        // 该 patch 是幂等的：同一地址再次触发 SIGILL 时，XPACI 不是 AUTIASP，
+        // 所以 ill_ins == 0xD50323BF 条件不满足，不会重复进入。
+        if (is_main
+                && (gDexHelperBiasCache != 0 || gPatchedIsHooked || gMainSuicideTries > 0)
+                && info != nullptr && info->si_code == ILL_ILLOPN
+                && pc > 0x10000UL) {
+            uint32_t ill_ins = 0;
+            if (safe_read_bytes(pc, &ill_ins, sizeof(ill_ins)) && ill_ins == 0xD50323BFu) {
+                // AUTIASP → XPACI X30 (0xDAC143FE)
+                // XPACI X30 编码：XPACI X0 = 0xDAC143E0，X30 = 0b11110 = 0x1E
+                // → 0xDAC143E0 | 0x1E = 0xDAC143FE
+                // 注意：0xDAC143DE 是错误值（bit5=0），会触发 ILL_ILLOPC，必须用 0xDAC143FE
+                static constexpr uint32_t kXpaciX30 = 0xDAC143FEu;
+                uintptr_t pg = pc & ~0xFFFUL;
+                bool mp_ok = false;
+                if (gOrigMprotectFwd)
+                    mp_ok = (gOrigMprotectFwd(reinterpret_cast<void*>(pg), 0x2000,
+                                              PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+                else
+                    mp_ok = (::mprotect(reinterpret_cast<void*>(pg), 0x2000,
+                                        PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+                if (mp_ok) {
+                    uint32_t *insn = reinterpret_cast<uint32_t*>(pc);
+                    *insn = kXpaciX30;
+                    __builtin___clear_cache(reinterpret_cast<char*>(pc),
+                                           reinterpret_cast<char*>(pc + 4));
+                    // ── 记录 AUTIASP 上下文，供 SIGSEGV 兜底 handler 使用 ─────────────
+                    gAutiaspFiredInDH = true;
+                    gAutiaspSP        = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+                    // ── 重扫 GOT：此时 DexHelper 的 lazy PLT 已被解析，
+                    //   可以找到之前未解析的 fgets GOT 条目并 hook 住，
+                    //   防止后续 fgets 调用再次触发 AUTIASP。
+                    {
+                        void *real_fgets = ::dlsym(RTLD_DEFAULT, "fgets");
+                        void *real_fchk  = ::dlsym(RTLD_DEFAULT, "__fgets_chk");
+                        uintptr_t dh2    = gDexHelperBiasCache;
+                        if (dh2 && (real_fgets || real_fchk)) {
+                            static constexpr uintptr_t kS0 = 0xE0000UL;
+                            static constexpr uintptr_t kS1 = 0x108000UL;
+                            uintptr_t *gs = reinterpret_cast<uintptr_t*>(dh2 + kS0);
+                            uintptr_t *ge = reinterpret_cast<uintptr_t*>(dh2 + kS1);
+                            uintptr_t hook_addr = reinterpret_cast<uintptr_t>(&dh_hooked_fgets);
+                            uintptr_t rf = real_fgets ? reinterpret_cast<uintptr_t>(real_fgets) : 0;
+                            uintptr_t rc = real_fchk  ? reinterpret_cast<uintptr_t>(real_fchk)  : 0;
+                            int found = 0;
+                            for (uintptr_t *p = gs; p < ge; ++p) {
+                                uintptr_t pg3 = reinterpret_cast<uintptr_t>(p) & ~0xFFFUL;
+                                if (::mprotect(reinterpret_cast<void*>(pg3), 0x1000, PROT_READ | PROT_WRITE) != 0) {
+                                    p = reinterpret_cast<uintptr_t*>(pg3 + 0x1000) - 1;
+                                    continue;
+                                }
+                                if ((rf && *p == rf) || (rc && *p == rc)) {
+                                    uintptr_t off = reinterpret_cast<uintptr_t>(p) - dh2;
+                                    LOGI("AUTIASP-rescan: DH GOT[fgets] 0x%lx → hook", off);
+                                    *p = hook_addr;
+                                    ++found;
+                                }
+                            }
+                            if (found == 0) {
+                                LOGI("AUTIASP-rescan: no new fgets GOT entry found");
+                            }
+                        }
+                    }
+                    // ── 关键：让 __sread 返回 0（EOF/错误）而非实际读取的字节数 ──────────
+                    // DexHelper 检测逻辑：如果 fgets 在 SP 被破坏后正常返回（非 NULL），
+                    // 说明被 hook 了。通过强制 __sread 返回 0，fgets 返回 NULL（EOF），
+                    // DexHelper 认为"未 hook"，跳过 kill 路径。
+                    // 同时：直接跳到调用者，跳过 __sread 的 epilogue（LDP/ADD/RET），
+                    // 因为 SP 已被 DexHelper 破坏，执行 epilogue 会从错误地址加载寄存器。
+                    uintptr_t raw_lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+                    uintptr_t stripped_lr = raw_lr;
+#if defined(__aarch64__)
+                    {
+                        register uintptr_t _lr asm("x0") = raw_lr;
+                        asm volatile(".inst 0xDAC143E0\n" : "+r"(_lr));  // XPACI X0
+                        stripped_lr = _lr;
+                    }
+#else
+                    stripped_lr = raw_lr & 0x0000FFFFFFFFFFFFull;
+#endif
+                    // 读取 AUTIASP 后面的指令，分析 epilogue 结构
+                    uint32_t instr1 = 0, instr2 = 0, instr3 = 0;
+                    safe_read_bytes(pc + 4,  &instr1, 4);
+                    safe_read_bytes(pc + 8,  &instr2, 4);
+                    safe_read_bytes(pc + 12, &instr3, 4);
+                    uintptr_t sp_val = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+                    LOGI("AUTIASP epilogue: pc=0x%lx sp=0x%lx lr=0x%lx stripped_lr=0x%lx "
+                         "+4=0x%08x +8=0x%08x +12=0x%08x x0=0x%lx",
+                         pc, sp_val, raw_lr, stripped_lr,
+                         instr1, instr2, instr3,
+                         static_cast<uintptr_t>(uc->uc_mcontext.regs[0]));
+
+                    if (stripped_lr > 0x10000UL) {
+                        // 策略：PC 保持不变（重试 XPACI X30），让 epilogue 正常执行
+                        // epilogue 会正确恢复 x29/x30/SP，然后 RET 跳回 fgets
+                        uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+                        LOGI("AUTIASP epilogue: fp=0x%lx", fp);
+                        // 只有在 DexHelper 已知范围内才将 x0 置 0（让 __sread 返回 0 字节）。
+                        // 在外部库触发的 AUTIASP 中，强行置 0 会污染该函数返回值，
+                        // 导致调用方计算出坏指针（如 0x11100000034），进而在 scudo 崩溃。
+                        bool pc_in_dh_exact = (gDexHelperBiasCache != 0
+                                               && pc >= gDexHelperBiasCache
+                                               && pc < gDexHelperBiasCache + 0x200000UL);
+                        if (pc_in_dh_exact) {
+                            uc->uc_mcontext.regs[0] = 0;
+                        }
+                        // 重试 XPACI 指令（让 epilogue 自然执行）
+                        LOGI("AUTIASP→XPACI X30 patch at 0x%lx (DH patched, tries=%d); "
+                             "%s retrying (epilogue will run, sp=0x%lx)",
+                             pc, gMainSuicideTries,
+                             pc_in_dh_exact ? "x0=0" : "x0=keep", sp_val);
+                    } else {
+                        // LR 无效（PAC 剥离失败）：回退到旧路径（重试指令）
+                        LOGI("AUTIASP→XPACI X30 patch at 0x%lx (DH patched, tries=%d); "
+                             "retrying (bad LR=0x%lx)", pc, gMainSuicideTries, stripped_lr);
+                    }
+                    return;
+                }
+                // mprotect 失败：fallback——剥离 PAC 后 skip+4
+                uintptr_t raw_lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+                uintptr_t stripped_lr = raw_lr;
+#if defined(__aarch64__)
+                {
+                    register uintptr_t _lr asm("x0") = raw_lr;
+                    asm volatile(".inst 0xDAC143E0\n" : "+r"(_lr));  // XPACI X0
+                    stripped_lr = _lr;
+                }
+#else
+                stripped_lr = raw_lr & 0x0000FFFFFFFFFFFFull;
+#endif
+                LOGI("AUTIASP fail mprotect err (DH patched, tries=%d): skip+4 pc=0x%lx lr=0x%lx->0x%lx",
+                     gMainSuicideTries, pc, raw_lr, stripped_lr);
+                uc->uc_mcontext.regs[30] = stripped_lr;
+                uc->uc_mcontext.pc = pc + 4;
                 return;
             }
         }
@@ -1930,8 +3103,14 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             syscall(SYS_exit, 0);
             __builtin_unreachable();
         }
-        LOGI("unaligned SIGBUS main: fault=0x%lx fp=0x%lx",
-             fault_addr, static_cast<uintptr_t>(uc->uc_mcontext.regs[29]));
+        LOGI("unaligned SIGBUS main: fault=0x%lx fp=0x%lx x0=0x%lx x1=0x%lx x8=0x%lx x27=0x%lx x28=0x%lx lr=0x%lx",
+             fault_addr, static_cast<uintptr_t>(uc->uc_mcontext.regs[29]),
+             static_cast<uintptr_t>(uc->uc_mcontext.regs[0]),
+             static_cast<uintptr_t>(uc->uc_mcontext.regs[1]),
+             static_cast<uintptr_t>(uc->uc_mcontext.regs[8]),
+             static_cast<uintptr_t>(uc->uc_mcontext.regs[27]),
+             static_cast<uintptr_t>(uc->uc_mcontext.regs[28]),
+             static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
         if (gMainSuicideTries < 4 && try_skip_unaligned_branch(uc)) {
             ++gMainSuicideTries;
             return;
@@ -1946,6 +3125,333 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         }
         forward_to_original(sig, info, uctx);
         return;
+    }
+
+    // ─── 情形0x: DexHelper kill 拦截（null 解引用 / ACCERR non-exec kill）────
+    // A) SEGV_MAPERR: fault_addr < 0x1000（写入 null 地址触发）
+    // B) SEGV_ACCERR: fault_addr == pc，DexHelper 把自身代码页标为 non-exec，
+    //    故意跳入触发 SIGSEGV；DexHelper 的 handler 本来负责恢复权限，
+    //    我们替换后需要自己拦截，直接 RET 跳回 LR。
+    // 策略：跳到 LR（从 DexHelper kill 函数返回），让进程继续存活。
+    // 特殊情形：LR == PC（DexHelper kill 通过 blr x0 / br x0 自跳），
+    //   此时不能跳 LR（死循环），改为从帧链 [x29+8] 读取真实返回地址。
+    {
+        uintptr_t dh_bias = gDexHelperBiasCache;
+        if (dh_bias == 0) dh_bias = so_bias(kDexHelperSo);
+        bool pc_in_dh = (dh_bias != 0 && pc >= dh_bias && pc < dh_bias + 0x200000UL);
+        bool is_null_kill  = (fault_addr < 0x1000UL);
+        bool is_accerr_kill = (info->si_code == SEGV_ACCERR && fault_addr == pc);
+        if (pc_in_dh && (is_null_kill || is_accerr_kill)) {
+#if defined(__aarch64__)
+            // ── 特殊情形 DH+0xa6bc4：检测函数 epilogue 处 ldr x8,[x22,0x28] ──
+            // 此指令用 x22 读 TPIDR+0x28（stack canary），但 x22 意外为 NULL。
+            // x22 本应在 DH+0xa6bac 通过 mrs x22,tpidr_el0 设置。
+            // 直接跳帧链会带着 x0=0 跳到外部调用者，导致 null-deref 循环。
+            // 修复：恢复 x22=TPIDR_EL0，重试该指令，让 DexHelper 正常返回。
+            if (is_null_kill && fault_addr == 0x28UL && pc - dh_bias == 0xa6bc4UL) {
+                uintptr_t tpidr = 0;
+                asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+                if (tpidr > 0x10000UL) {
+                    LOGI("DH+0xa6bc4 null-kill(x22=NULL): restore x22=tpidr=0x%lx, retry",
+                         tpidr);
+                    uc->uc_mcontext.regs[22] = tpidr;
+                    // 不改 pc，重试指令
+                    return;
+                }
+            }
+#endif
+
+            uintptr_t lr = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+            // Strip PAC from LR (in case it's signed)
+            uintptr_t stripped_lr = lr;
+#if defined(__aarch64__)
+            {
+                register uintptr_t _lr asm("x0") = lr;
+                asm volatile(".inst 0xDAC143E0\n" : "+r"(_lr));  // XPACI X0
+                stripped_lr = _lr;
+            }
+#endif
+
+            // 检测 LR == PC（指向同一 DexHelper 地址），直接跳会死循环。
+            // 改从帧链 [x29+8] 读真实调用者返回地址。
+            bool lr_loops_back = (stripped_lr == pc) ||
+                                 (dh_bias != 0 && stripped_lr >= dh_bias &&
+                                         stripped_lr < dh_bias + 0x200000UL);
+            if (lr_loops_back) {
+#if defined(__aarch64__)
+                uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+                uintptr_t real_ret = 0;
+                // [x29+8] 是 DexHelper kill 函数 prologue 保存的调用者 LR
+                if (fp > 0x10000UL) {
+                    // 安全读：用 __builtin_expect + 检查对齐
+                    uintptr_t ret_slot = fp + 8;
+                    if ((ret_slot & 7) == 0) {
+                        // 通过信号安全读（在信号 handler 里）
+                        volatile uintptr_t *p = reinterpret_cast<volatile uintptr_t *>(ret_slot);
+                        // 只要地址映射正常就不会再触发 SIGSEGV（已在 altstack）
+                        real_ret = *p;
+                        // Strip PAC
+                        register uintptr_t _r asm("x0") = real_ret;
+                        asm volatile(".inst 0xDAC143E0\n" : "+r"(_r));  // XPACI X0
+                        real_ret = _r;
+                    }
+                }
+                LOGI("DexHelper kill intercepted(%s): pc=DH+0x%lx fault=0x%lx lr=0x%lx (tries=%d)"
+                     " -> frame-chain ret=0x%lx",
+                     is_accerr_kill ? "ACCERR-nonexec" : "null-kill",
+                     pc - dh_bias, fault_addr, lr, gMainSuicideTries, real_ret);
+                if (real_ret > 0x10000UL) {
+                    uc->uc_mcontext.pc = real_ret;
+                    uc->uc_mcontext.regs[0] = 0;
+                    return;
+                }
+                // 帧链也读不到有效地址：尝试 x29 再上一层 [x29+0]+8
+                if (fp > 0x10000UL) {
+                    uintptr_t prev_fp = 0;
+                    volatile uintptr_t *pp = reinterpret_cast<volatile uintptr_t *>(fp);
+                    if (((uintptr_t)pp & 7) == 0) prev_fp = *pp;
+                    if (prev_fp > 0x10000UL) {
+                        uintptr_t ret2 = 0;
+                        volatile uintptr_t *p2 = reinterpret_cast<volatile uintptr_t *>(prev_fp + 8);
+                        if (((uintptr_t)p2 & 7) == 0) {
+                            ret2 = *p2;
+                            register uintptr_t _r2 asm("x0") = ret2;
+                            asm volatile(".inst 0xDAC143E0\n" : "+r"(_r2));
+                            ret2 = _r2;
+                        }
+                        LOGI("DexHelper kill: frame-chain L2 ret=0x%lx", ret2);
+                        if (ret2 > 0x10000UL) {
+                            uc->uc_mcontext.pc = ret2;
+                            uc->uc_mcontext.regs[0] = 0;
+                            return;
+                        }
+                    }
+                }
+#endif
+                // 完全没有有效返回地址：park
+                LOGI("DexHelper kill: LR loops back and frame-chain invalid, parking");
+                uc->uc_mcontext.pc = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+                uc->uc_mcontext.sp = reinterpret_cast<uintptr_t>(gParkStack + sizeof(gParkStack) - 16);
+                uc->uc_mcontext.regs[29] = 0;
+                uc->uc_mcontext.regs[30] = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+                return;
+            }
+
+            LOGI("DexHelper kill intercepted(%s): pc=DH+0x%lx fault=0x%lx lr=0x%lx (tries=%d) -> return",
+                 is_accerr_kill ? "ACCERR-nonexec" : "null-kill",
+                 pc - dh_bias, fault_addr, lr, gMainSuicideTries);
+            if (stripped_lr > 0x10000UL) {
+                uc->uc_mcontext.pc = stripped_lr;
+                uc->uc_mcontext.regs[0] = 0;  // 假装返回 0（成功）
+                return;
+            }
+            // LR 无效：park 主线程避免反复崩溃
+            LOGI("DexHelper null-kill: LR invalid (0x%lx), parking", lr);
+            uc->uc_mcontext.pc = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+            uc->uc_mcontext.sp = reinterpret_cast<uintptr_t>(gParkStack + sizeof(gParkStack) - 16);
+            uc->uc_mcontext.regs[29] = 0;
+            uc->uc_mcontext.regs[30] = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+            return;
+        }
+    }
+
+    // ─── 情形DH-FGETS: AUTIASP patch 后 fgets 内部 null 解引用 ──────────────
+    // 场景：DexHelper maps scan 调用 fgets（via 未 hook 的 PLT at DH+0x2BFF0），
+    //       AUTIASP 失败 → 我们 patch AUTIASP→XPACI，XPACI RET 跳到 fgets 内部
+    //       某处，fgets 访问 null 指针 → SIGSEGV SEGV_MAPERR fault_addr=0。
+    // 策略：跳到 DexHelper maps scan 在 fgets 调用后的位置（DH+0xa6c68），
+    //       x0=0（fgets 返回 NULL），让 DexHelper 认为 maps 扫描没发现问题（x19=0）。
+    if (sig == SIGSEGV && gAutiaspFiredInDH
+            && fault_addr < 0x10UL
+            && gDexHelperBiasCache != 0
+            && pc > 0x10000UL) {
+        uintptr_t dh_ret = gDexHelperBiasCache + 0xa6c68UL;
+        // 验证 PC 不在 DexHelper（否则按 null-kill 处理）
+        bool pc_in_dh2 = (pc >= gDexHelperBiasCache && pc < gDexHelperBiasCache + 0x200000UL);
+        if (!pc_in_dh2) {
+            LOGI("DH-fgets null-deref: pc=0x%lx fault=0x%lx → jump DH+0xa6c68=0x%lx x0=0",
+                 pc, fault_addr, dh_ret);
+            gAutiaspFiredInDH = false;   // 清除标志，避免重入
+            uc->uc_mcontext.pc = dh_ret;
+            uc->uc_mcontext.regs[0] = 0;  // fgets returns NULL
+            return;
+        }
+    }
+
+    // ─── 情形DH-POISON-TSD: DexHelper 毒 TSD 指针 ─────────────────────────
+    // DexHelper 检测到 bypass 后，把 scudo allocator 的 mutex/TSD 地址替换成
+    // 一个超出 39-bit VA 范围的"毒指针"（如 0x11100000034），下次 malloc 时
+    // scudo CAS 崩溃（mmap 无法映射该地址，内核拒绝）。
+    // 策略：从 x29 帧链向上回溯，找到 DexHelper 的 malloc 调用 LR，
+    //       直接跳回 DexHelper 并以 x0=0（NULL）模拟 malloc 失败返回，
+    //       跳过整个 scudo 路径。
+    if (sig == SIGSEGV && info->si_code == SEGV_MAPERR
+            && fault_addr != pc
+            && fault_addr > 0x1000000000UL   // > 16GB → 明显是毒指针
+            && gDexHelperBiasCache != 0) {
+        uintptr_t dh_base = gDexHelperBiasCache;
+        uintptr_t dh_end  = dh_base + 0x200000UL;
+        uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+
+        LOGI("DH-poison-TSD: fault=0x%lx pc=0x%lx lr=0x%lx fp=0x%lx; walking frames",
+             fault_addr, pc,
+             untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30])), fp);
+
+        for (int depth = 0; depth < 32; ++depth) {
+            if (fp < 0x10000UL || (fp & 7u) != 0) break;
+            uintptr_t saved_fp = 0, saved_lr = 0;
+            if (!safe_read_bytes(fp,     &saved_fp, sizeof(saved_fp))) break;
+            if (!safe_read_bytes(fp + 8, &saved_lr, sizeof(saved_lr))) break;
+
+            // Strip PAC from saved_lr
+            uintptr_t stripped = saved_lr;
+#if defined(__aarch64__)
+            {
+                register uintptr_t _r asm("x0") = saved_lr;
+                asm volatile(".inst 0xDAC143E0\n" : "+r"(_r));  // XPACI X0
+                stripped = _r;
+            }
+#endif
+            LOGI("DH-poison-TSD walk[%d]: fp=0x%lx saved_lr=0x%lx stripped=0x%lx",
+                 depth, fp, saved_lr, stripped);
+
+            if (stripped >= dh_base && stripped < dh_end) {
+                // 找到 DexHelper 的 malloc 调用返回地址
+                LOGI("DH-poison-TSD: DH frame depth=%d ret=0x%lx (DH+0x%lx) → NULL",
+                     depth, stripped, stripped - dh_base);
+                uc->uc_mcontext.pc        = stripped;
+                uc->uc_mcontext.regs[0]   = 0;        // malloc returns NULL
+                uc->uc_mcontext.regs[29]  = saved_fp; // restore fp
+                uc->uc_mcontext.sp        = fp + 16;  // past saved fp/lr pair
+                return;
+            }
+            fp = saved_fp;
+        }
+        // ── 帧链里没有 DH 帧 ──────────────────────────────────────────────
+        // 场景：DexHelper 把 scudo TSD header 指针毒化成 fault_addr，
+        //       真正崩溃发生在 app/mPaaS 库的 malloc 路径（调用方不在 DH VA）。
+        //
+        // 策略：
+        //   1. 扫描 TLS（TPIDR_EL0 ± 128KB）及当前线程栈（SP ± 256KB）中
+        //      存储 fault_addr 的内存位置，全部清零 → 修复 scudo TSD 结构，
+        //      使后续 malloc 不再反复 fault。
+        //   2. 同时把寄存器里持有 fault_addr 的也清零。
+        //   3. 最后 return NULL 给 LR，让 TSD accessor 以失败返回继续执行。
+        {
+            // ── 读取 TPIDR_EL0（线程指针）──────────────────────────────────
+            uintptr_t tpidr = 0;
+#if defined(__aarch64__)
+            asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+#endif
+            // ── 扫描并清零内存中所有毒指针值 ──────────────────────────────
+            // 注意：fault_addr 是"基址+偏移"访问的结果（如 0x11100000004），
+            //       而内存中存储的是"基址"本身（如 0x11100000000）。
+            //       策略：清零所有满足条件的值：
+            //         (a) val == fault_addr（直接命中）
+            //         (b) (val & ~0xFFUL) == (fault_addr & ~0xFFUL)（同一毒结构体字段）
+            //         (c) val > 0x1000000000UL（> 16GB，明显是毒指针）
+            //       扫描范围：TPIDR_EL0 ± 64KB + SP ± 64KB
+            int mem_fixed = 0;
+            uintptr_t poison_base = fault_addr & ~0xFFUL;  // 毒指针基址（取低 8 位为 0）
+            auto scan_range = [&](uintptr_t base, uintptr_t end_addr) {
+                uintptr_t start = (base + 7u) & ~7UL;
+                uintptr_t end2  = end_addr  & ~7UL;
+                if (start >= end2) return;
+                for (uintptr_t addr = start; addr + 8 <= end2; addr += 8) {
+                    uintptr_t val = 0;
+                    if (!safe_read_bytes(addr, &val, sizeof(val))) continue;
+                    // 检查是否是毒指针（同一结构体内任意字段，或超 16GB 的异常指针）
+                    bool is_poison = (val == fault_addr)
+                        || ((val & ~0xFFUL) == poison_base && val > 0x1000000000UL)
+                        || (val > 0x1000000000UL && (val >> 32) == (fault_addr >> 32));
+                    if (is_poison) {
+                        *reinterpret_cast<volatile uintptr_t*>(addr) = 0UL;
+                        mem_fixed++;
+                    }
+                }
+            };
+            // ── TPIDR_EL0 ± 64KB （TLS block）
+            if (tpidr > 0x10000UL)
+                scan_range(tpidr - 0x10000UL, tpidr + 0x10000UL);
+            else if (tpidr > 0)
+                scan_range(tpidr, tpidr + 0x10000UL);
+            // ── 当前 SP ± 64KB（栈帧）
+            uintptr_t sp_now = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+            if (sp_now > 0x10000UL)
+                scan_range(sp_now - 0x10000UL, sp_now + 0x10000UL);
+            // ── pthread_internal_t → key_data（存储 scudo TSD 指针的精确位置）
+            // Android bionic ARM64: TPIDR_EL0[slot7] = &pthread_internal_t
+            // TLS_SLOT_THREAD_ID = 7, key_data 在 pthread_internal_t 偏移 ~0x100
+            if (tpidr > 0) {
+                uintptr_t pth_ptr = 0;
+                if (safe_read_bytes(tpidr + 7 * 8, &pth_ptr, sizeof(pth_ptr)) && pth_ptr > 0x10000UL) {
+                    // key_data 数组：128 个 key * 16 bytes = 2048 bytes，从偏移 0x100 开始扫
+                    scan_range(pth_ptr + 0x100UL, pth_ptr + 0x100UL + 128 * 16);
+                    LOGI("DH-poison-TSD: pthread_internal_t=0x%lx, key_data scanned", pth_ptr);
+                }
+            }
+            LOGI("DH-poison-TSD: scanned TLS/stack/pthread, zeroed %d locs of 0x%lx base=0x%lx (tpidr=0x%lx)",
+                 mem_fixed, fault_addr, poison_base, tpidr);
+
+            // ── 清零寄存器中持有毒指针的项 ──────────────────────────────
+            int poison_reg = -1;
+            for (int i = 0; i < 30; i++) {
+                uintptr_t v = static_cast<uintptr_t>(uc->uc_mcontext.regs[i]);
+#if defined(__aarch64__)
+                {
+                    register uintptr_t _r asm("x0") = v;
+                    asm volatile(".inst 0xDAC143E0\n" : "+r"(_r));  // XPACI X0
+                    v = _r;
+                }
+#endif
+                if (v == fault_addr) {
+                    if (poison_reg < 0) poison_reg = i;
+                    uc->uc_mcontext.regs[i] = 0;
+                }
+            }
+
+            // ── return NULL 给 LR，让 scudo TSD accessor 以失败返回 ──────
+            // 注意：若 LR == PC（会导致无限循环），沿帧链找上一层返回地址。
+            uintptr_t outside_lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+#if defined(__aarch64__)
+            {
+                register uintptr_t _r asm("x0") = outside_lr;
+                asm volatile(".inst 0xDAC143E0\n" : "+r"(_r));  // XPACI X0
+                outside_lr = _r;
+            }
+#endif
+            // 若 LR == PC，往上爬帧链找第一个不等于 PC 的 LR
+            if (outside_lr == pc || outside_lr < 0x10000UL) {
+                uintptr_t walk_fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+                for (int d = 0; d < 8; ++d) {
+                    if (walk_fp < 0x10000UL || (walk_fp & 7u) != 0) break;
+                    uintptr_t sfp = 0, slr = 0;
+                    if (!safe_read_bytes(walk_fp,     &sfp, sizeof(sfp))) break;
+                    if (!safe_read_bytes(walk_fp + 8, &slr, sizeof(slr))) break;
+#if defined(__aarch64__)
+                    {
+                        register uintptr_t _r asm("x0") = slr;
+                        asm volatile(".inst 0xDAC143E0\n" : "+r"(_r));  // XPACI X0
+                        slr = _r;
+                    }
+#endif
+                    if (slr > 0x10000UL && slr != pc) {
+                        outside_lr = slr;
+                        LOGI("DH-poison-TSD: LR==PC, walked frame[%d] lr=0x%lx", d, outside_lr);
+                        break;
+                    }
+                    walk_fp = sfp;
+                }
+            }
+            if (outside_lr > 0x10000UL && outside_lr != pc) {
+                LOGI("DH-poison-TSD: no DH frame, poison_reg=%d mem_fixed=%d, return NULL to lr=0x%lx",
+                     poison_reg, mem_fixed, outside_lr);
+                uc->uc_mcontext.pc      = outside_lr;
+                uc->uc_mcontext.regs[0] = 0;
+                return;
+            }
+        }
+        LOGI("DH-poison-TSD: no DH frame found in chain, forwarding");
     }
 
     // ─── 情形0: JNI_OnLoad 跳到垃圾地址（SecNeo 自毁变体） ───
@@ -2116,7 +3622,12 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             // 不是 ART 内部崩溃 → 像 DexHelper 自毁一样尝试 LR 恢复
             if (!pc_in_art) {
                 uintptr_t lr = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
-                LOGI("SecNeo null-deref: fault=0x%lx pc=0x%lx lr=0x%lx -> try recovery", fault_addr, pc, lr);
+                LOGI("SecNeo null-deref: fault=0x%lx pc=0x%lx lr=0x%lx x0=0x%lx x1=0x%lx x8=0x%lx x27=0x%lx -> try recovery",
+                     fault_addr, pc, lr,
+                     static_cast<uintptr_t>(uc->uc_mcontext.regs[0]),
+                     static_cast<uintptr_t>(uc->uc_mcontext.regs[1]),
+                     static_cast<uintptr_t>(uc->uc_mcontext.regs[8]),
+                     static_cast<uintptr_t>(uc->uc_mcontext.regs[27]));
                 if (try_return_from_jni_onload(uc)) {
                     ++gMainSuicideTries;
                     return;
@@ -2146,16 +3657,125 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
     // 1) DexHelper exec 段内自毁 shellcode（PC 落在 DexHelper）
     // 2) race-patcher / GOT 补丁线程写未解密页（fault 落在 DexHelper，PC 在我们 so）
     // 非主线程一律吞掉，避免整进程被拖死。
+    // 3) 主线程：SIGBUS bypass 后 cont 重定向失败（假 X20 结构不完整），
+    //    此时 PC 在 DexHelper 范围内、gMainSuicideTries > 0 → fallback 到 JNI_OnLoad 返回。
     if (info->si_code == SEGV_ACCERR) {
         uintptr_t dh_bias = gDexHelperBiasCache;
         if (dh_bias == 0) dh_bias = so_bias(kDexHelperSo);
         bool pc_in_dh = (dh_bias != 0 && pc >= dh_bias && pc < dh_bias + 0x200000UL);
         bool fault_in_dh = (dh_bias != 0 && fault_addr >= dh_bias && fault_addr < dh_bias + 0x200000UL);
         if ((pc_in_dh || fault_in_dh) && !is_main) {
+            // 非主线程：检测栈溢出自杀 → patch 后重试（不退出线程，让它正常返回）
+            uintptr_t sp_now = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+            bool stack_guard_hit_nm = (fault_addr > 0x10000UL && sp_now > 0x10000UL &&
+                                       fault_addr < sp_now && (sp_now - fault_addr) < 0x10000UL);
+            if (stack_guard_hit_nm && pc_in_dh) {
+                uintptr_t pg = pc & ~0xFFFUL;
+                bool mp_ok = false;
+                if (gOrigMprotectFwd)
+                    mp_ok = (gOrigMprotectFwd(reinterpret_cast<void*>(pg), 0x2000,
+                                              PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+                else
+                    mp_ok = (::mprotect(reinterpret_cast<void*>(pg), 0x2000,
+                                        PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+                if (mp_ok) {
+                    uint32_t *code = reinterpret_cast<uint32_t*>(pc);
+                    code[0] = 0xD2800000u;  // MOV X0, #0
+                    code[1] = 0xD65F03C0u;  // RET
+                    __builtin___clear_cache(reinterpret_cast<char*>(pc),
+                                            reinterpret_cast<char*>(pc) + 8);
+                    LOGI("DexHelper suicide patch (non-main): pc=0x%lx", pc);
+                    return;
+                }
+            }
             LOGI("DexHelper ACCERR intercepted: pc=0x%lx fault=0x%lx pc_in=%d fault_in=%d -> thread exit",
                  pc, fault_addr, (int)pc_in_dh, (int)fault_in_dh);
             syscall(SYS_exit, 0);
             __builtin_unreachable();
+        }
+        // 主线程：PC 在 DexHelper 且 SIGBUS bypass 已尝试过
+        if (pc_in_dh && is_main && gMainSuicideTries > 0) {
+            // ── 检测 DexHelper 栈溢出自杀函数 ────────────────────────────────
+            // 特征：fault_addr ≈ SP（触碰栈 guard page，故意通过 STP [SP, #-N]! 分配超大帧）
+            uintptr_t sp_now = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+            bool stack_guard_hit = (fault_addr > 0x10000UL && sp_now > 0x10000UL &&
+                                    fault_addr < sp_now && (sp_now - fault_addr) < 0x10000UL);
+            // ── 检测到 DexHelper 自杀 → patch + JNI_OnLoad 双保险 ───────────
+            // 策略：先 patch 该函数为 RET（阻止栈溢出），
+            //        再立即从 JNI_OnLoad 返回（避免 caller 因 noreturn 假设导致状态损坏）。
+            // 这样既阻断了自杀，又把控制权还给 ART，不让 DexHelper 继续在破损栈上执行。
+            if (stack_guard_hit || (gMainSuicideTries >= 2 && pc_in_dh)) {
+                LOGI("DexHelper stack-overflow suicide: pc=0x%lx fault=0x%lx sp=0x%lx tries=%d -> patch",
+                     pc, fault_addr, sp_now, gMainSuicideTries);
+                // 1. Patch 该自杀函数为 MOV X0,0; RET（防止栈溢出，让调用者得到"未 hook"结果）
+                uintptr_t pg = pc & ~0xFFFUL;
+                bool mp_ok = false;
+                if (gOrigMprotectFwd)
+                    mp_ok = (gOrigMprotectFwd(reinterpret_cast<void*>(pg), 0x2000,
+                                              PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+                else
+                    mp_ok = (::mprotect(reinterpret_cast<void*>(pg), 0x2000,
+                                        PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+                if (mp_ok) {
+                    uint32_t *code = reinterpret_cast<uint32_t*>(pc);
+                    code[0] = 0xD2800000u;  // MOV X0, #0
+                    code[1] = 0xD65F03C0u;  // RET
+                    __builtin___clear_cache(reinterpret_cast<char*>(pc),
+                                            reinterpret_cast<char*>(pc) + 8);
+                    LOGI("DexHelper suicide patch: pc=0x%lx written MOV X0,0; RET", pc);
+                }
+                // 2. 优先尝试 JNI_OnLoad 路径（JNI_OnLoad 阶段适用）
+                if (try_return_from_jni_onload(uc)) {
+                    ++gMainSuicideTries;
+                    return;
+                }
+                if (try_resume_main_after_suicide(uc, fault_addr)) {
+                    ++gMainSuicideTries;
+                    return;
+                }
+                // 3. JNI 路径不可用（app 运行时 watchdog）——
+                //    patch 已写入，直接 return 让 CPU retry 被 patch 的指令（MOV X0,0;RET）。
+                //    不要 fall-through 到 forward_to_original，否则进程会被系统 crash handler 杀死。
+                if (mp_ok) {
+                    LOGI("DexHelper suicide patch done (runtime watchdog), retry patched instruction pc=0x%lx", pc);
+                    ++gMainSuicideTries;
+                    return;
+                }
+                // patch 失败：设 PC=LR 强制返回（以 X0=0 返回给调用者）
+                {
+                    uintptr_t lr = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+                    if (lr > 0x10000UL && (lr & 3) == 0) {
+                        LOGI("DexHelper suicide patch failed, forcing return to LR=0x%lx", lr);
+                        uc->uc_mcontext.pc = lr;
+                        uc->uc_mcontext.regs[0] = 0;
+                        ++gMainSuicideTries;
+                        return;
+                    }
+                }
+                // 最后手段：park 主线程，不让进程死亡
+                LOGI("DexHelper suicide patch+LR all failed, parking main thread pc=0x%lx", pc);
+                ++gMainSuicideTries;
+                uc->uc_mcontext.pc = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+                uc->uc_mcontext.regs[30] = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+                return;
+            }
+            // ── cont redirect 失败 → fallback：直接从 JNI_OnLoad 返回 JNI_VERSION_1_6
+            LOGI("DexHelper ACCERR in main: pc=0x%lx fault=0x%lx tries=%d -> fallback JNI_OnLoad return",
+                 pc, fault_addr, gMainSuicideTries);
+            if (try_return_from_jni_onload(uc)) {
+                ++gMainSuicideTries;
+                return;
+            }
+            if (try_resume_main_after_suicide(uc, fault_addr)) {
+                ++gMainSuicideTries;
+                return;
+            }
+            // 所有 JNI 路径失败：pc_in_dh 情况下不 forward，直接 park 主线程保住进程
+            LOGI("DexHelper ACCERR in main: all fallbacks failed, parking main thread pc=0x%lx", pc);
+            ++gMainSuicideTries;
+            uc->uc_mcontext.pc = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+            uc->uc_mcontext.regs[30] = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
+            return;
         }
     }
 
@@ -2470,6 +4090,22 @@ static bool install_sigsegv_handler() {
     gDexHelperBiasCache = so_bias(kDexHelperSo);
     LOGI("bias cache: libart=0x%lx dexhelper=0x%lx main_tid=%d sub=%d",
          gLibartBiasCache, gDexHelperBiasCache, gMainTid, (int)gIsSubProcess);
+    // ── 预防 DexHelper 检测函数运行：写 non-zero 到 [DH+0x1077d0] ──────────
+    // DH+0xa6bbc: ldr x0, [x23, 0x7d0]  (x23+0x7d0 = DH+0x1077d0)
+    // DH+0xa6bc0: cbz x0, detection      ← 如果该值非零，函数直接走 early-return，
+    // 不再执行 TSD 毒化逻辑，彻底绕过 DexHelper 检测。
+    if (gDexHelperBiasCache != 0) {
+        volatile uint64_t *dh_cache_ptr =
+            reinterpret_cast<volatile uint64_t *>(gDexHelperBiasCache + 0x1077d0UL);
+        if (*dh_cache_ptr == 0) {
+            *dh_cache_ptr = 1ULL;   // 任意非零值，让 cbz 不跳转
+            LOGI("DH detection-cache[0x1077d0] pre-poisoned to 1 (dh=0x%lx)",
+                 gDexHelperBiasCache);
+        } else {
+            LOGI("DH detection-cache[0x1077d0] already non-zero: 0x%llx",
+                 (unsigned long long)*dh_cache_ptr);
+        }
+    }
     if (gSigInstalled) return true;
 
     struct sigaction sa{};
@@ -2488,6 +4124,190 @@ static bool install_sigsegv_handler() {
         LOGW("failed to install SIGILL handler: %s", strerror(errno));
         // SIGILL 是可选的，失败不阻止整体安装
     }
+    // ─── SIGABRT handler：拦截 DexHelper watchdog 的 SIGABRT ─────────────────
+    // DexHelper 有多种 SIGABRT 路径：
+    //   • watchdog 线程 sigqueue() → si_code = SI_QUEUE (-1)
+    //   • 其他线程 tgkill(main) → si_code = SI_TKILL (-6)
+    //   • kill(getpid()) → si_code = SI_USER (0)
+    // 只要 gMainSuicideTries > 0（bypass 激活），一律吞掉。
+    // stack_chk_fail / abort() 也用 SI_TKILL，但那时进程已经报错无法修复，
+    // 实测中这些崩溃已被更早的处理链捕获；正常卸载（bypass 结束后）不再拦截。
+    {
+        struct sigaction sa_abrt{};
+        sa_abrt.sa_sigaction = [](int sig, siginfo_t* info, void* /*ctx*/) {
+            if (sig == SIGABRT && gMainSuicideTries > 0) {
+                LOGI("SecNeo SIGABRT blocked si_code=%d from pid=%d uid=%d",
+                     info ? info->si_code : -99,
+                     info ? info->si_pid : -1,
+                     info ? info->si_uid : -1);
+                return;  // 吞掉：DexHelper 自保杀手
+            }
+            // bypass 未激活时：恢复默认并重新发送
+            struct sigaction dfl{};
+            dfl.sa_handler = SIG_DFL;
+            sigaction(SIGABRT, &dfl, nullptr);
+            syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGABRT);
+        };
+        sa_abrt.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa_abrt.sa_mask);
+        sigaction(SIGABRT, &sa_abrt, &gOldSigabrt);
+    }
+
+    // ── Seccomp：在内核层拦截 DexHelper 对自身进程发 SIGKILL/SIGABRT 的 inline SVC ──
+    // DexHelper 检测到 Xposed 后用 `svc #0` 直接调内核，完全绕过 GOT hook。
+    // 覆盖：kill / tgkill / rt_sigqueueinfo / rt_tgsigqueueinfo
+    // 目标信号：SIGKILL(9) / SIGABRT(6)，仅针对本进程 pid。
+    // si_code=-1(SI_QUEUE) 说明 DexHelper 用 rt_tgsigqueueinfo(297) 而非 rt_sigqueueinfo(311)。
+    // SECCOMP_FILTER_FLAG_TSYNC(1) 把过滤器同步到进程内所有线程。
+    {
+#ifndef SYS_kill
+#define SYS_kill        62
+#endif
+#ifndef SYS_tgkill
+#define SYS_tgkill      234
+#endif
+#ifndef SYS_rt_sigqueueinfo
+#define SYS_rt_sigqueueinfo  311
+#endif
+#ifndef SYS_rt_tgsigqueueinfo
+#define SYS_rt_tgsigqueueinfo 297
+#endif
+#ifndef SYS_seccomp
+#define SYS_seccomp     277
+#endif
+        // seccomp_data 字段偏移（arm64，64-bit kernel）
+        // struct seccomp_data { int nr(0); __u32 arch(4); __u64 ip(8); __u64 args[6](16+8*i); }
+        static constexpr uint32_t OFF_NR     = 0;   // nr
+        static constexpr uint32_t OFF_ARG0   = 16;  // args[0]
+        static constexpr uint32_t OFF_ARG1   = 24;  // args[1]
+        static constexpr uint32_t OFF_ARG2   = 32;  // args[2]
+
+        pid_t my_pid = static_cast<pid_t>(::getpid());
+
+        // BPF 程序：
+        // SECCOMP_SECTION(nr, off_pid, off_sig) — 匹配 pid==my_pid 时 block SIGKILL/SIGABRT
+        //   [0] LD nr
+        //   [1] JEQ nr jt=0 jf=7   (match→[2], no→skip 7→next section)
+        //   [2] LD arg_pid
+        //   [3] JEQ my_pid jt=0 jf=3 (match→[4], no→[7]=ALLOW)
+        //   [4] LD arg_sig
+        //   [5] JEQ SIGKILL jt=2 jf=0 (match→[8]=BLOCK, no→[6])
+        //   [6] JEQ SIGABRT jt=1 jf=0 (match→[8]=BLOCK, no→[7]=ALLOW)
+        //   [7] RET ALLOW
+        //   [8] RET EPERM
+        //
+        // SECCOMP_SECTION_KILL(nr, off_pid, off_sig) — 还额外拦截 pid==0 和 pid==-my_pid
+        //   [0] LD nr
+        //   [1] JEQ nr jt=0 jf=9   (match→[2], no→skip 9→next section)
+        //   [2] LD arg_pid
+        //   [3] JEQ my_pid jt=1 jf=0  (match→[5], no→[4])
+        //   [4] JEQ 0      jt=0 jf=1  (match→[5], no→[6])
+        //   [5] JEQ -my_pid jt=0 jf=3 (match→[9]=ALLOW? NO: we want block)
+        //       Wait, need to check: if pid==0 or pid==my_pid or pid==-my_pid → check sig → block
+        // Rewrite for 3-way OR on pid:
+        //   [0] LD nr
+        //   [1] JEQ nr jt=0 jf=10
+        //   [2] LD arg_pid
+        //   [3] JEQ my_pid jt=4 jf=0  (match→[8]=LD sig, no→[4])
+        //   [4] JEQ 0 jt=3 jf=0       (match→[8]=LD sig, no→[5])
+        //   [5] JEQ (uint32)(-my_pid) jt=2 jf=0  (match→[8], no→[6])
+        //   [6] JEQ (uint32)(-pgid) jt=1 jf=0    (match→[8], no→[7]=ALLOW)
+        //   [7] RET ALLOW
+        //   [8] LD arg_sig
+        //   [9] JEQ SIGKILL jt=1 jf=0 (match→[11]=BLOCK, no→[10])
+        //   [10] JEQ SIGABRT jt=0 jf=1 (match→[11]=BLOCK, no→[12]=ALLOW)
+        //   [11] RET EPERM
+        //   [12] RET ALLOW
+        // 13 instructions. Too complex. Use simpler approach:
+        //
+        // For kill: block if (pid==my_pid||pid==0) AND sig==SIGKILL/SIGABRT
+        //   [0] LD nr
+        //   [1] JEQ nr jt=0 jf=9
+        //   [2] LD arg_pid
+        //   [3] JEQ my_pid jt=1 jf=0  (→[5] match, →[4] no-match)
+        //   [4] JEQ 0 jt=0 jf=4       (→[5] match, →[9]=ALLOW no-match)
+        //   [5] LD arg_sig
+        //   [6] JEQ SIGKILL jt=2 jf=0 (→[9]=BLOCK match, →[7] no-match)
+        //   [7] JEQ SIGABRT jt=1 jf=0 (→[9]=BLOCK match, →[8]=ALLOW no-match)
+        //   [8] RET ALLOW
+        //   [9] RET EPERM
+        // 10 instructions. jf at [1] = 8 (skip to [10]).
+        //
+        // 注：每段以 "LD nr" 开头保证各段独立，不依赖上一段遗留的 accumulator 值。
+
+#define SECCOMP_SECTION(syscall_nr, off_pid, off_sig)               \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, OFF_NR),                    \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(syscall_nr), 0, 8), \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (off_pid)),                 \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(my_pid), 0, 4),\
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (off_sig)),                 \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SIGKILL,  3, 0),\
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SIGABRT,  2, 0),\
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SIGILL,   1, 0),\
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),                  \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM)
+
+        // 扩展版：同时拦截 kill(0,SIGKILL) 和 kill(my_pid,SIGKILL)
+        // 10 指令，next section 在 offset +10。
+        //  [0]LD nr [1]JEQ→9 [2]LD pid [3]JEQ(my_pid)jt1jf0→[5]/[4]
+        //  [4]JEQ(0)jt0jf4→[5]/[9=ALLOW] [5]LD sig
+        //  [6]JEQ(SIGKILL)jt2jf0→[9=EPERM]/[7]
+        //  [7]JEQ(SIGABRT)jt1jf0→[9=EPERM]/[8=ALLOW]
+        //  [8]RET ALLOW [9]RET EPERM
+#define SECCOMP_SECTION_KILL_ZERO(syscall_nr, off_pid, off_sig)         \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, OFF_NR),                        \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(syscall_nr), 0, 9),\
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (off_pid)),                     \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(my_pid), 1, 0),    \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0,               0, 5),       \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (off_sig)),                     \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SIGKILL,  3, 0),   \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SIGABRT,  2, 0),   \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SIGILL,   1, 0),   \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),                      \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM)
+
+        struct sock_filter bpf[] = {
+            // kill(pid, sig) — 拦截 pid==my_pid 或 pid==0（杀进程组）
+            SECCOMP_SECTION_KILL_ZERO(SYS_kill,          OFF_ARG0, OFF_ARG1),
+            // tgkill(tgid, tid, sig)
+            SECCOMP_SECTION(SYS_tgkill,              OFF_ARG0, OFF_ARG2),
+            // rt_sigqueueinfo(pid, sig, siginfo)
+            SECCOMP_SECTION(SYS_rt_sigqueueinfo,     OFF_ARG0, OFF_ARG1),
+            // rt_tgsigqueueinfo(tgid, tid, sig, siginfo)
+            SECCOMP_SECTION(SYS_rt_tgsigqueueinfo,   OFF_ARG0, OFF_ARG2),
+            // exit_group: 终止整个进程组，DexHelper 可能用此绕过 kill/tgkill 过滤
+            // 拦截后返回 EPERM（调用方看起来像系统不支持）
+            // 注意：不拦截 SYS_exit（单线程退出），否则 pthread_exit() 也会卡死
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, OFF_NR),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SYS_exit_group, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM),
+            // 其余全部放行
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+#undef SECCOMP_SECTION
+#undef SECCOMP_SECTION_KILL_ZERO
+
+        struct sock_fprog prog;
+        prog.len    = (unsigned short)(sizeof(bpf) / sizeof(bpf[0]));
+        prog.filter = bpf;
+
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        // flag=1 = SECCOMP_FILTER_FLAG_TSYNC：同步到进程内所有线程
+        int sc_ret = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 1U, &prog);
+        if (sc_ret != 0) {
+            // TSYNC 失败时降级：只在当前线程安装（flag=0）
+            sc_ret = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0U, &prog);
+        }
+        if (sc_ret == 0) {
+            LOGI("seccomp kill-filter installed (pid=%d): "
+                 "blocking kill(self|0)/tgkill/rt_sigqueueinfo/rt_tgsigqueueinfo(self,SIGKILL|SIGABRT)",
+                 (int)my_pid);
+        } else {
+            LOGW("seccomp install failed errno=%d", errno);
+        }
+    }
+
     gSigInstalled = true;
     LOGI("installed DexHelper suicide SIGSEGV/SIGBUS handler");
     return true;
@@ -2560,6 +4380,52 @@ struct MprotectHookInfo {
 };
 static MprotectHookInfo gMprotectHookInfo;
 
+// 扫描刚解密的 DexHelper 代码区，NOP 掉 STR XZR,[X27,#0x3F8]（置零看门狗状态）
+// 注意：必须使用 orig_mprotect 而非 ::mprotect，防止递归触发 hooked_mprotect。
+static void scan_and_nop_dexhelper_region(void *addr, size_t len, MprotectFn orig_mprotect) {
+    static constexpr uint32_t kStrXzrX27_3f8 = 0xF901FF7F;  // STR XZR,[X27,#0x3F8]  Rn=27(11011) Rt=31(11111)
+    static constexpr uint32_t kStrXzrX27_3f0 = 0xF901FB7F;  // STR XZR,[X27,#0x3F0]
+    static constexpr uint32_t kStrXzrX28_3f8 = 0xF901FF9F;  // STR XZR,[X28,#0x3F8]  Rn=28(11100)
+    static constexpr uint32_t kNop            = 0xD503201F;  // NOP
+
+    // 先读扫描（读权限已有），找目标后再改写权限写 NOP，避免不必要的 mprotect
+    uint32_t *p     = reinterpret_cast<uint32_t *>(addr);
+    size_t    count = len / 4;
+    bool any_found = false;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t ins = 0;
+        // safe_read_bytes 避免直接 p[i] 在读阶段崩溃
+        if (!safe_read_bytes(reinterpret_cast<uintptr_t>(&p[i]), &ins, sizeof(ins))) break;
+        if (ins == kStrXzrX27_3f8 || ins == kStrXzrX27_3f0 || ins == kStrXzrX28_3f8) {
+            any_found = true;
+            break;
+        }
+    }
+    if (!any_found) return;
+
+    // 有目标：先 mprotect 加 WRITE 权限
+    if (orig_mprotect(addr, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGW("DexHelper mprotect: failed to make 0x%lx writable, errno=%d",
+             reinterpret_cast<uintptr_t>(addr), errno);
+        return;
+    }
+
+    int found = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (p[i] == kStrXzrX27_3f8 || p[i] == kStrXzrX27_3f0 || p[i] == kStrXzrX28_3f8) {
+            LOGI("DexHelper scan: NOP ins=0x%08x at 0x%lx", p[i],
+                 reinterpret_cast<uintptr_t>(&p[i]));
+            p[i] = kNop;
+            found++;
+        }
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(addr),
+                            reinterpret_cast<char*>(addr) + len);
+    orig_mprotect(addr, len, PROT_READ | PROT_EXEC);  // 恢复原权限
+    LOGI("DexHelper scan: NOP'd %d STR-XZR gadgets in 0x%lx+0x%lx", found,
+         reinterpret_cast<uintptr_t>(addr), len);
+}
+
 static int hooked_mprotect(void *addr, size_t len, int prot) {
     // 防止 patch_ret0_at 内部调用 mprotect 时递归进入
     if (gInMprotectHook) return gOrigMprotect(addr, len, prot);
@@ -2599,6 +4465,50 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                         gPatchedSuicide = true;
                 }
                 gInMprotectHook = false;
+                // ── 扫描并 NOP 掉 STR XZR,[X27,#0x3F8] 等看门狗状态清零指令 ──
+                // SIGBUS 代码（zeroing stack slot + BR unaligned）可能在当前页或相邻页
+                scan_and_nop_dexhelper_region(addr, len, gOrigMprotect);
+                // 也扫描前后各一页（DexHelper 可能未对这些页单独 mprotect）
+                {
+                    uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+                    for (int _pg = -2; _pg <= 2; _pg++) {
+                        if (_pg == 0) continue;
+                        uintptr_t page_start = a + static_cast<uintptr_t>(_pg) * 0x1000;
+                        // 只扫描在 DexHelper exec 段范围内的页面
+                        if (page_start < bias || page_start >= bias + 0x200000UL) continue;
+                        scan_and_nop_dexhelper_region(reinterpret_cast<void*>(page_start), 0x1000, gOrigMprotect);
+                    }
+                }
+                // ── 在正常执行上下文中 patch DexHelper GOT ──────────────────────
+                patch_dexhelper_got(bias);
+                // ── CGB DexHelper v2 已知栈溢出自杀函数 pre-patch ──────────────
+                // 这些函数故意分配超大栈帧（STP [SP,-N]!）触发栈溢出 SIGSEGV。
+                // 主线程的可以靠 SIGSEGV handler 在运行时捕获，但后台看门狗线程
+                // （如 ScoutStat 对应 0x4A2EC）自己的栈已耗尽，signal handler 无法
+                // 在其栈上运行，必须在此提前 patch 为 MOV X0,0;RET。
+                {
+                    static const uintptr_t kCGBSuicideFnOffsets[] = {
+                        0x4A21CUL,  // main-thread Xposed check suicide #1
+                        0x4A2ECUL,  // watchdog thread suicide (ScoutStat)
+                        0x41648UL,  // main-thread Xposed check suicide #2
+                        0x41044UL,  // main-thread Xposed check suicide #3
+                        0x49D00UL,  // main-thread Xposed check suicide #4
+                        0x491F8UL,  // main-thread Xposed check suicide #5
+                        0x41710UL,  // possible variant
+                        0x41060UL,  // possible variant
+                    };
+                    for (uintptr_t off : kCGBSuicideFnOffsets) {
+                        void *fn = reinterpret_cast<void*>(bias + off);
+                        // 检查地址可访问且是合法函数入口（首指令不是 NOP/RET）
+                        uint32_t first = 0;
+                        if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, sizeof(first))) {
+                            if (first == 0xD65F03C0u || first == 0xD503201Fu) continue; // 已是RET/NOP
+                            gInMprotectHook = true;
+                            patch_ret0_at(fn, "suicide.cgb.stackof.prepatch");
+                            gInMprotectHook = false;
+                        }
+                    }
+                }
             } else {
                 // 工商等其它行：0x32780 落在函数中部，改 ret0 会让 JNI_OnLoad 中途返回，
                 // ART 随后在 "Bad JNI version" 里对野指针 memcpy（启动闪退）。
@@ -2621,6 +4531,7 @@ static bool install_mprotect_hook() {
     write_abs_jump(reinterpret_cast<char *>(tramp) + kJumpSize,
                    reinterpret_cast<char *>(target) + kJumpSize);
     gOrigMprotect = reinterpret_cast<MprotectFn>(tramp);
+    gOrigMprotectFwd = gOrigMprotect;  // 同步给 try_skip_unaligned_branch 使用
     gMprotectHookInfo.target = target;
     std::memcpy(gMprotectHookInfo.orig, target, kJumpSize);
     if (!mprotect_rwx(target, kJumpSize)) { LOGW("mprotect rwx failed"); return false; }
@@ -3062,7 +4973,9 @@ void *hooked_android_dlopen_ext(const char *filename, int flags, const void *ext
         try_patch_dexhelper(handle);  // 含 suicide 内存扫描
         // 注意：dl_iterate_phdr hook 永久保留！
         // isHooked() 常在 JNI_OnLoad / 业务启动后才调用；过早卸载会让它重新枚举到 LSPosed。
-        uninstall_mprotect_hook();
+        // mprotect hook 也保留：DexHelper 的 JNI_OnLoad 阶段继续用 mprotect 解密代码页，
+        // 我们需要在每次解密时扫描并 NOP STR XZR,[X27,#0x3F8]（零化上下文自杀代码）。
+        // hook 将在 SIGBUS 处理完成后（try_skip_unaligned_branch 中）自动卸载。
         // 不要在这里放行。DexHelper 的工人线程会改 ART 方法入口，
         // 若在 newApplication 的 AllocObject 之前跑起来，就会跳进不可执行的 boot.art 闪退。
         // 放行改到主线程消息末尾，见 NativeBypassBridge.releaseDexGateLater。
@@ -3139,7 +5052,8 @@ static bool is_self_kill_target(pid_t pid) {
 }
 
 static int hooked_kill(pid_t pid, int sig) {
-    if (is_self_kill_target(pid) && (sig == SIGKILL || sig == SIGTERM)) {
+    if (is_self_kill_target(pid) && (sig == SIGKILL || sig == SIGTERM || sig == SIGILL ||
+        (sig == SIGABRT && gMainSuicideTries > 0))) {
         LOGI("blocked self kill(pid=%d, sig=%d)", (int)pid, sig);
         return 0;
     }
@@ -3147,7 +5061,8 @@ static int hooked_kill(pid_t pid, int sig) {
 }
 
 static int hooked_tgkill(int tgid, int tid, int sig) {
-    if (tgid == static_cast<int>(getpid()) && (sig == SIGKILL || sig == SIGTERM)) {
+    if (tgid == static_cast<int>(getpid()) && (sig == SIGKILL || sig == SIGTERM || sig == SIGILL ||
+        (sig == SIGABRT && gMainSuicideTries > 0))) {
         LOGI("blocked self tgkill(tgid=%d, tid=%d, sig=%d)", tgid, tid, sig);
         return 0;
     }
@@ -3184,11 +5099,30 @@ static bool install_symbol_hook(const char *name, void *hook_fn, InlineHook *hk,
     return true;
 }
 
+// ─── sigqueue hook：挡住 DexHelper watchdog 通过 sigqueue() 发送的 SIGABRT ─────
+using SigqueueFn = int (*)(pid_t, int, const union sigval);
+static SigqueueFn gOrigSigqueue = nullptr;
+static InlineHook gSigqueueHook;
+
+static int hooked_sigqueue(pid_t pid, int sig, const union sigval value) {
+    if (sig == SIGABRT && (pid == 0 || pid == getpid())) {
+        LOGI("blocked sigqueue SIGABRT to self (pid=%d)", (int)pid);
+        return 0;
+    }
+    if (gOrigSigqueue) return gOrigSigqueue(pid, sig, value);
+    return 0;
+}
+
+// (inline fgets/fgets_chk hooks removed: patching libc bytes is detected by app's anti-tamper scan)
+
 static bool install_kill_hooks() {
     bool ok1 = install_symbol_hook("kill", reinterpret_cast<void *>(&hooked_kill),
                                    &gKillHook, reinterpret_cast<void **>(&gOrigKill));
     bool ok2 = install_symbol_hook("tgkill", reinterpret_cast<void *>(&hooked_tgkill),
                                    &gTgkillHook, reinterpret_cast<void **>(&gOrigTgkill));
+    // sigqueue 用于 DexHelper watchdog 通过 SI_QUEUE 发 SIGABRT
+    install_symbol_hook("sigqueue", reinterpret_cast<void *>(&hooked_sigqueue),
+                        &gSigqueueHook, reinterpret_cast<void **>(&gOrigSigqueue));
     return ok1 || ok2;
 }
 #else
