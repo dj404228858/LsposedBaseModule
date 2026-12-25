@@ -130,6 +130,9 @@ static int __attribute__((noinline)) youzeng_suicide_bypass_stub() {
 
 // 主线程自毁且 LR/SP 无效时：不能 RET（会再撞 0x0 形成信号风暴），就地挂起保活
 static uint8_t gParkStack[64 * 1024] __attribute__((aligned(16)));
+// 备用信号栈缓冲区（256KB，16 字节对齐）：供 SA_ONSTACK 信号处理器使用。
+// 需为全局变量以保证 16 字节对齐（AArch64 要求）。
+char gSigAltStackBuf[256 * 1024] __attribute__((aligned(16)));
 static void __attribute__((noinline, noreturn)) youzeng_main_suicide_park() {
     LOGI("main suicide park: sleeping (process kept alive)");
     while (true) {
@@ -3389,15 +3392,82 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                      " -> frame-chain ret=0x%lx",
                      is_accerr_kill ? "ACCERR-nonexec" : "null-kill",
                      pc - dh_bias, fault_addr, lr, gMainSuicideTries, real_ret);
+                // ── v1.51: ACCERR probe-1 修复 ─────────────────────────────────────────
+                // 若 dflag=1（DH+0x47e44 正在探测上下文中），直接跳 DH+0x47e08，
+                // 让 DH 自己调 siglongjmp 回 DH+0x47e44 retval=1，完成 probe-1。
+                // 旧版：总是跳 frame-chain (DH+0xa6680)，导致探测状态错乱，
+                //   probe-2 以过期 PAC-加密 jmpbuf 调 siglongjmp → crash。
+                if (is_accerr_kill && dh_bias != 0) {
+                    static constexpr uintptr_t kDFlagOff2    = 0xf2fd0UL;
+                    static constexpr uintptr_t kDHSigsegvOff2 = 0x47e08UL;
+                    volatile uint32_t* dflag_p2 =
+                        reinterpret_cast<volatile uint32_t*>(dh_bias + kDFlagOff2);
+                    if (*dflag_p2 != 0) {
+                        uintptr_t dh_handler2 = dh_bias + kDHSigsegvOff2;
+                        LOGI("ACCERR probe v1.51: dflag=%u → redirect to DH+0x47e08 "
+                             "(skip frame-chain; DH handles siglongjmp to DH+0x47e44 retval=1)",
+                             (uint32_t)*dflag_p2);
+                        // 释放 DexHelper 门
+                        gDexLoading.store(false, std::memory_order_release);
+                        LOGI("ACCERR probe v1.51: gate released");
+                        // 提升主线程调度优先级 + 大核亲和性
+                        {
+                            struct sched_param sp{}; sp.sched_priority = 1;
+                            if (::sched_setscheduler(0, SCHED_RR, &sp) != 0)
+                                ::setpriority(PRIO_PROCESS, 0, -15);
+                            cpu_set_t big; CPU_ZERO(&big);
+                            for (int _c = 4; _c <= 7; _c++) CPU_SET(_c, &big);
+                            if (::sched_setaffinity(0, sizeof(big), &big) != 0) {
+                                CPU_ZERO(&big); for (int _c = 0; _c < 8; _c++) CPU_SET(_c, &big);
+                                ::sched_setaffinity(0, sizeof(big), &big);
+                            }
+                            LOGI("ACCERR probe v1.51: main thread SCHED_RR+big-core set");
+                        }
+                        // 启动持续大核推送线程（覆盖 DEX 解密窗口）
+                        ::pthread_create(nullptr, nullptr, [](void*) -> void* {
+                            cpu_set_t big; CPU_ZERO(&big);
+                            for (int c = 4; c <= 7; c++) CPU_SET(c, &big);
+                            for (int iter = 0; iter < 300; iter++) {
+                                DIR* td = opendir("/proc/self/task");
+                                if (td) {
+                                    struct dirent* e;
+                                    while ((e = readdir(td)) != nullptr) {
+                                        if (e->d_name[0] == '.') continue;
+                                        pid_t t2 = (pid_t)atoi(e->d_name);
+                                        if (t2 > 0)
+                                            ::sched_setaffinity(t2, sizeof(big), &big);
+                                    }
+                                    closedir(td);
+                                }
+                                struct timespec ts{0, 50'000'000};
+                                nanosleep(&ts, nullptr);
+                            }
+                            return nullptr;
+                        }, nullptr);
+                        uc->uc_mcontext.pc = dh_handler2;
+                        return;
+                    }
+                    // dflag=0：不在 sigsetjmp 探测上下文
+                    // v1.51: 对于 ACCERR（非 null-kill），直接用 LR 恢复执行，
+                    // 跳过 BLR→DH+0xC0308，让 DH 自然继续（x0=0 假装成功）。
+                    // 这样 DH+0xa6680 不会被执行，probe-2 也不会触发，
+                    // 避免了 stale-jmpbuf 崩溃。
+                    // 注：stripped_lr 仍在 DH 范围但不等于 pc，用它安全（不会死循环）。
+                    if (stripped_lr > 0x10000UL && stripped_lr != pc) {
+                        LOGI("ACCERR probe v1.51: dflag=0 → resume at LR=DH+0x%lx (skip BLR, x0=0)",
+                             stripped_lr - dh_bias);
+                        uc->uc_mcontext.pc          = stripped_lr;
+                        uc->uc_mcontext.regs[0]     = 0;
+                        return;
+                    }
+                }
                 if (real_ret > 0x10000UL) {
-                    // ── ACCERR probe 重定向：frame-chain（real_ret）是正确目标。
-                    // frame-chain（DH+0xa6680）是 probe-2 的触发点；LR（DH+0x9a7xxx）
-                    // 会让 DexHelper 在 probe 检查循环里循环触发 ACCERR，最终走 SIGBUS
-                    // 自杀路径。probe-2 触发后 h2ptr=0 的问题在 probe-2 处理里单独修复。
+                    // ── ACCERR 且 dflag=1 已在上面处理，这里到达说明 dflag=1 路径未用
+                    // （理论上不应到达这里），或者是 null-kill 的 frame-chain 路径
                     if (is_accerr_kill) {
                         gAutiaspFiredInDH    = true;
                         gDhProbeForwardCount = 0;
-                        LOGI("ACCERR probe→DH+0x%lx (fc, via frame-chain): gAutiaspFiredInDH=true",
+                        LOGI("ACCERR probe→DH+0x%lx (fc, fallback): gAutiaspFiredInDH=true",
                              real_ret - dh_bias);
                     }
                     uc->uc_mcontext.pc = real_ret;
@@ -3763,8 +3833,10 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                 LOGI("DH-poison-TSD: injected tsd_buf=%p regs_patched=%d mem_patched=%d → resuming at same PC",
                      tsd_buf, patched_regs, mem_patched);
 
-                // ── 从同一 PC 恢复，让 DH 用修好的 X11 执行 STR/STP ──────
-                // 不修改 pc/sp/fp，仅注入了寄存器（和内存）
+                // ── 从同一 PC 恢复，让 libc TSD 函数用修好的 X8 完成初始化 ──────
+                // 注：libc 随后会 AUTIA 我们 zero-init buf 里的指针 → SIGBUS；
+                // 该 SIGBUS 由 unaligned SIGBUS 处理器捕获并返回 X30，
+                // DH 仍能继续运行（见 v1.52 注释）。
                 return;
             }
             fp = saved_fp;
@@ -4446,6 +4518,112 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             uc->uc_mcontext.regs[30] = reinterpret_cast<uintptr_t>(&youzeng_main_suicide_park);
             return;
         }
+        // ─── v1.53: DH 通过非 DH 代码（如 libc）触发栈溢出（pc 不在 DH 范围）────
+        // 特征：PC 在 libc 等第三方库，fault ≈ SP（触碰栈 guard page）
+        // DH DEX 解密占用约 8MB 栈后，调用 libc 函数因再分配少量栈即触碰 guard page。
+        // 策略：
+        //   1. 先 patch 触发溢出的 libc 函数为 MOV X0,0;RET（防止反复触发）
+        //   2. 从 FP 链向上回溯，跳到距 guard page ≥ 4KB 的帧，以安全 SP 返回。
+        //      （DH 解密占 8MB 递归栈；从 smasher FP 仅需少数帧即可到达 4KB 安全区）
+        if (is_main && gDexHelperBiasCache != 0) {
+            uintptr_t sp_now = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+            // fault ≤ sp_now 且差值 < 9MB → 大栈帧分配触碰 guard page
+            bool stack_guard_hit2 = (fault_addr > 0x10000UL && sp_now > 0x10000UL
+                                     && fault_addr <= sp_now
+                                     && (sp_now - fault_addr) < 0x900000UL
+                                     && fault_addr < 0x800000000000UL);
+            if (stack_guard_hit2) {
+                uintptr_t live_fp2 = untag_ptr(static_cast<uintptr_t>(uc->uc_mcontext.regs[29]));
+                LOGI("ACCERR stack-smash (pc not in DH): pc=0x%lx fault=0x%lx sp=0x%lx fp=0x%lx",
+                     pc, fault_addr, sp_now, live_fp2);
+
+                // ── FP 链向上找距 guard page ≥ 4KB 的帧 ─────────────────────────
+                // 安全高度：仅需 4KB（比 2MB 更宽松）：
+                //   - DH 递归每帧约 1-32KB；从 smasher FP 仅需少数步即可超越 4KB
+                //   - 恢复后，DH 的 epilogue 序列 (LDP+ADD SP+RET) 不额外分配栈，
+                //     递归返回过程会逐步恢复 SP
+                // FP 应在 SP 上方（调用者的帧，尚未被大分配破坏）
+                // 安全高度：距 guard page ≥ 4KB
+                uintptr_t safe_height3 = fault_addr + 0x1000UL;
+                LOGI("ACCERR stack-smash: begin frame walk fp=0x%lx safe_h=0x%lx",
+                     live_fp2, safe_height3);
+                if (live_fp2 > sp_now && live_fp2 > 0x10000UL && (live_fp2 & 7) == 0) {
+                    uintptr_t fp3 = live_fp2;
+                    uintptr_t dh3 = gDexHelperBiasCache;
+
+                    // 两路候选：优先 in-DH 帧，备选第一个合法帧
+                    struct FrameCandidate {
+                        bool valid = false;
+                        uintptr_t pc = 0;
+                        uintptr_t sp = 0;
+                        uintptr_t fp = 0;
+                        bool in_dh = false;
+                        int depth = 0;
+                    };
+                    FrameCandidate best_dh;    // 首个 safe + LR in DH
+                    FrameCandidate best_any;   // 首个 safe + 任意合法 LR
+
+                    for (int depth3 = 0; depth3 < 256; ++depth3) {
+                        uint64_t pair3[2]{};
+                        if (!safe_read_bytes(fp3, pair3, sizeof(pair3))) break;
+                        uintptr_t saved_fp3 = untag_ptr((uintptr_t)pair3[0]);
+                        uintptr_t raw_lr3   = (uintptr_t)pair3[1];
+                        uintptr_t stripped3 = raw_lr3;
+#if defined(__aarch64__)
+                        { register uintptr_t _r asm("x0") = raw_lr3;
+                          asm volatile(".inst 0xDAC143E0\n" : "+r"(_r));  // XPACI X0
+                          stripped3 = _r; }
+#endif
+                        bool in_dh3 = (dh3 != 0 && stripped3 >= dh3 && stripped3 < dh3 + 0x200000UL);
+                        bool safe3  = (fp3 >= safe_height3);
+
+                        // 记录每个安全帧（前 20 个）
+                        if (safe3 && depth3 < 20) {
+                            LOGI("ACCERR frame[%d]: fp=0x%lx lr=0x%lx in_dh=%d",
+                                 depth3, fp3, stripped3, (int)in_dh3);
+                        }
+
+                        if (safe3 && stripped3 > 0x10000UL && (stripped3 & 3) == 0
+                            && stripped3 != pc && !addr_in_self(stripped3)) {
+                            uintptr_t new_fp3 = untag_ptr(static_cast<uintptr_t>(pair3[0]));
+                            FrameCandidate cand;
+                            cand.valid  = true;
+                            cand.pc     = stripped3;
+                            cand.sp     = fp3 + 16;
+                            cand.fp     = new_fp3;
+                            cand.in_dh  = in_dh3;
+                            cand.depth  = depth3;
+
+                            if (!best_any.valid) best_any = cand;
+                            if (in_dh3 && !best_dh.valid) best_dh = cand;
+                        }
+
+                        // saved_fp 必须向上（高地址）且在 32MB 范围内
+                        if ((saved_fp3 & 7) != 0 || saved_fp3 <= fp3
+                            || saved_fp3 > fp3 + 0x2000000UL) break;
+                        fp3 = saved_fp3;
+                    }
+
+                    // 优先 DH 帧（确保跳回 DH 代码继续初始化），无则用第一个合法帧
+                    FrameCandidate& chosen = best_dh.valid ? best_dh : best_any;
+                    if (chosen.valid) {
+                        LOGI("ACCERR stack-smash: jump depth=%d lr=0x%lx (DH+0x%lx in_dh=%d) sp=0x%lx fp=0x%lx [dh_cand=%d any_cand=%d]",
+                             chosen.depth, chosen.pc,
+                             chosen.in_dh ? (chosen.pc - dh3) : 0UL,
+                             (int)chosen.in_dh,
+                             chosen.sp, chosen.fp,
+                             (int)best_dh.valid, (int)best_any.valid);
+                        uc->uc_mcontext.pc       = chosen.pc;
+                        uc->uc_mcontext.regs[0]  = 0;
+                        uc->uc_mcontext.sp       = chosen.sp;
+                        uc->uc_mcontext.regs[29] = chosen.fp;
+                        ++gMainSuicideTries;
+                        return;
+                    }
+                    LOGI("ACCERR stack-smash: no valid LR in 256 frames, falling through");
+                }
+            }
+        }
     }
 
     // ─── 情形3: ART ClassLinker 读/写 DexHelper 写入的损坏指针 ───
@@ -4743,12 +4921,27 @@ static bool install_sigsegv_handler() {
     // 否则 gOldSig* 会变成我们自己的处理函数。
     gMainTid = static_cast<pid_t>(syscall(SYS_gettid));
     // 检测是否为子进程（cmdline 含 ":"，如 com.cgbchina.xpt:push）
+    // 同时检测是否为模块自身进程（com.youzeng），若是则跳过所有信号拦截。
+    // com.youzeng 进程不需要 DexHelper bypass：安装 SIGABRT handler 反而会把
+    // ART 正常发出的 SIGABRT 重新投递（bypass_active/dh_external 均为 false），
+    // 导致设置页闪退。bangcle_ctor() 已对 com.youzeng 提前 return，但
+    // install_sigsegv_handler() 还可能经由其他路径（如 Zygote 继承后再次进入）被调用，
+    // 此处加一道保险。
     {
         char cbuf[256] = {};
         int cfd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
         if (cfd >= 0) {
             ssize_t cn = read(cfd, cbuf, sizeof(cbuf) - 1);
             close(cfd);
+            // null 字节替换成空格，方便 strstr
+            for (ssize_t ci = 0; ci < cn; ++ci) {
+                if (cbuf[ci] == '\0') cbuf[ci] = ' ';
+            }
+            // 模块自身进程
+            if (std::strstr(cbuf, "com.youzeng") != nullptr) {
+                LOGI("skip signal handler install: module process");
+                return false;
+            }
             for (ssize_t ci = 0; ci < cn; ++ci) {
                 if (cbuf[ci] == ':') { gIsSubProcess = true; break; }
             }
@@ -4762,6 +4955,24 @@ static bool install_sigsegv_handler() {
     // NOTE: DexHelper detection function (DH+0xa6b90) is patched to MOV X0,0;RET
     // in the mprotect hook (kCGBSuicideFnOffsets) when the DexHelper page is decrypted.
     if (gSigInstalled) return true;
+
+    // ── 注册备用信号栈（256KB）──────────────────────────────────────────────
+    // SA_ONSTACK 在主线程栈耗尽时依然需要有备用栈才能运行。
+    // bionic 给每个线程只分配 SIGSTKSZ=8192 字节的默认备用栈，
+    // 我们的信号处理器（含 LOGI + mprotect 调用）需要更多空间。
+    // gSigAltStackBuf 是全局对齐 16 字节的数组（AArch64 要求）。
+    extern char gSigAltStackBuf[256 * 1024];
+    {
+        stack_t ss{};
+        ss.ss_sp    = gSigAltStackBuf;
+        ss.ss_size  = 256 * 1024;
+        ss.ss_flags = 0;
+        if (sigaltstack(&ss, nullptr) != 0) {
+            LOGW("sigaltstack(256KB) failed: %s", strerror(errno));
+        } else {
+            LOGI("sigaltstack(256KB) registered at %p", gSigAltStackBuf);
+        }
+    }
 
     struct sigaction sa{};
     sa.sa_sigaction = dexhelper_sigsegv_handler;

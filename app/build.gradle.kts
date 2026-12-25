@@ -15,8 +15,8 @@ android {
         applicationId = "com.youzeng"
         minSdk = 24
         targetSdk = 36
-        versionCode = 50
-        versionName = "1.50"
+        versionCode = 54
+        versionName = "1.54"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
