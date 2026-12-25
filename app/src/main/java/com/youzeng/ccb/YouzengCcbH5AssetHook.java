@@ -253,6 +253,8 @@ public final class YouzengCcbH5AssetHook {
     private static String rewriteBalanceText(String s, Object view) {
         if (s == null || isKeypadLabel(s)) return null;
         if (view != null && earningsColumn(view)) return null;
+        // 账户总览数字人民币页也写「可用余额」，金额保持钱包原文。
+        if (view != null && blockHasDigitalRmbWallet(view)) return null;
         String bal = cachedBal;
         if (bal == null || bal.isEmpty() || s.isEmpty()) return null;
         String balPlain = plainAmt(bal);
@@ -327,19 +329,44 @@ public final class YouzengCcbH5AssetHook {
         return handler;
     }
 
-    /** 昨日收益和总资产在同一张卡片里。收益那一列的数字保持原样。 */
+    /** 昨日收益和总资产在同一张卡片里。有贷款时两列会摊平，收益旁边的数字保持原样。 */
     private static boolean earningsColumn(Object start) {
         if (!(start instanceof android.view.View)) return false;
         android.view.View cur = (android.view.View) start;
-        for (int up = 0; up < 3 && cur != null; up++) {
+        for (int up = 0; up < 4 && cur != null; up++) {
             Object parent = cur.getParent();
             if (!(parent instanceof android.view.ViewGroup)) break;
-            String labels = siblingLabelText((android.view.ViewGroup) parent, cur);
-            boolean earn = isEarningsLabel(labels);
-            boolean bal = isBalanceLabel(labels);
-            if (earn && !bal) return true;
-            if (bal && !earn) return false;
-            cur = (android.view.View) parent;
+            android.view.ViewGroup group = (android.view.ViewGroup) parent;
+            int self = group.indexOfChild(cur);
+            int earnBefore = -1;
+            int balBefore = -1;
+            int earnAfter = -1;
+            int balAfter = -1;
+            int n = Math.min(group.getChildCount(), 12);
+            for (int i = 0; i < n; i++) {
+                if (i == self) continue;
+                android.view.View child = group.getChildAt(i);
+                if (child == null) continue;
+                StringBuilder sb = new StringBuilder();
+                appendViewText(child, 0, sb);
+                String text = sb.toString();
+                boolean earn = isEarningsLabel(text);
+                boolean bal = isBalanceLabel(text);
+                if (i < self) {
+                    if (earn) earnBefore = i;
+                    if (bal) balBefore = i;
+                } else {
+                    if (earn && earnAfter < 0) earnAfter = i;
+                    if (bal && balAfter < 0) balAfter = i;
+                }
+            }
+            if (earnBefore >= 0 || balBefore >= 0) {
+                return earnBefore > balBefore;
+            }
+            if (earnAfter >= 0 || balAfter >= 0) {
+                return earnAfter >= 0 && (balAfter < 0 || earnAfter < balAfter);
+            }
+            cur = group;
         }
         return false;
     }
@@ -351,17 +378,6 @@ public final class YouzengCcbH5AssetHook {
 
     private static boolean isBalanceLabel(String s) {
         return s != null && (s.contains("总资产") || s.contains("可用余额"));
-    }
-
-    private static String siblingLabelText(android.view.ViewGroup group, android.view.View self) {
-        StringBuilder sb = new StringBuilder();
-        int n = Math.min(group.getChildCount(), 8);
-        for (int i = 0; i < n; i++) {
-            android.view.View child = group.getChildAt(i);
-            if (child == null || child == self) continue;
-            appendViewText(child, 0, sb);
-        }
-        return sb.toString();
     }
 
     private static void appendViewText(android.view.View view, int depth, StringBuilder sb) {
@@ -386,6 +402,35 @@ public final class YouzengCcbH5AssetHook {
             android.view.View view = (android.view.View) cur;
             if (containsBalanceLabel(view, 0)) return true;
             cur = view.getParent();
+        }
+        return false;
+    }
+
+    /** 数字人民币钱包卡片上的可用余额不是储蓄卡余额。 */
+    private static boolean blockHasDigitalRmbWallet(Object start) {
+        Object cur = start;
+        for (int up = 0; up < 6 && cur instanceof android.view.View; up++) {
+            android.view.View view = (android.view.View) cur;
+            if (containsDigitalRmbWallet(view, 0)) return true;
+            cur = view.getParent();
+        }
+        return false;
+    }
+
+    private static boolean containsDigitalRmbWallet(android.view.View view, int depth) {
+        if (view instanceof android.widget.TextView) {
+            CharSequence text = ((android.widget.TextView) view).getText();
+            if (text != null) {
+                String s = text.toString();
+                if (s.contains("数字人民币钱包") || s.contains("查看钱包编号")) return true;
+            }
+        }
+        if (depth >= 3 || !(view instanceof android.view.ViewGroup)) return false;
+        android.view.ViewGroup group = (android.view.ViewGroup) view;
+        int n = Math.min(group.getChildCount(), 20);
+        for (int i = 0; i < n; i++) {
+            android.view.View child = group.getChildAt(i);
+            if (child != null && containsDigitalRmbWallet(child, depth + 1)) return true;
         }
         return false;
     }
@@ -1367,7 +1412,7 @@ public final class YouzengCcbH5AssetHook {
             + "window.__yzBal=bal;"
             // ── 金额只跟自己的标签。昨日收益和总资产并排时，不能把收益写成余额。──
             + "function findAmtNear(label,maxUp){"
-            + "  var known=['\\u603b\\u8d44\\u4ea7','\\u6628\\u65e5\\u6536\\u76ca','\\u7d2f\\u8ba1\\u6536\\u76ca','\\u6301\\u6709\\u6536\\u76ca','\\u4eca\\u65e5\\u6536\\u76ca','\\u53ef\\u7528\\u4f59\\u989d','\\u6570\\u5b57\\u4eba\\u6c11\\u5e01'];"
+            + "  var known=['\\u603b\\u8d44\\u4ea7','\\u6628\\u65e5\\u6536\\u76ca','\\u7d2f\\u8ba1\\u6536\\u76ca','\\u6301\\u6709\\u6536\\u76ca','\\u4eca\\u65e5\\u6536\\u76ca','\\u53ef\\u7528\\u4f59\\u989d','\\u6570\\u5b57\\u4eba\\u6c11\\u5e01','\\u6211\\u7684\\u8d37\\u6b3e','\\u8d37\\u6b3e\\u4f59\\u989d','\\u8d37\\u6b3e'];"
             + "  function kind(text){for(var i=0;i<known.length;i++){if(text.indexOf(known[i])>=0)return known[i];}return '';}"
             + "  function pick(nodes,labelNode){"
             + "    var labels=[],amts=[];"
@@ -1415,6 +1460,8 @@ public final class YouzengCcbH5AssetHook {
             + "  var b=window.__yzBal;"
             // 如果切换到"账户总览"页则停止
             + "  if(document.body.textContent.indexOf('\\u8d22\\u5bcc\\u5168\\u666f')>=0)return 0;"
+            + "  if(document.body.textContent.indexOf('\\u6570\\u5b57\\u4eba\\u6c11\\u5e01\\u94b1\\u5305')>=0)return 0;"
+            + "  if(document.body.textContent.indexOf('\\u67e5\\u770b\\u94b1\\u5305\\u7f16\\u53f7')>=0)return 0;"
             + "  var cnt=0;"
             + "  function fmtAmt(nb){"
             + "    var n=parseFloat(String(nb).replace(/,/g,''));"
@@ -1428,7 +1475,7 @@ public final class YouzengCcbH5AssetHook {
             + "  var r3=findAmtNear('\\u53ef\\u7528\\u4f59\\u989d',5);" // 可用余额
             + "  if(r3&&r3.node.textContent.trim()!==bFmt){r3.node.textContent=bFmt;cnt++;}"
             + "  if(typeof window.ccbOtherPageRefreshAssetsBalance==='function'){"
-            + "    try{window.ccbOtherPageRefreshAssetsBalance({totalAssets:b,zzcZCNum:b});}catch(e){}"
+            + "    try{window.ccbOtherPageRefreshAssetsBalance({totalAssets:b});}catch(e){}"
             + "  }"
             + "  return cnt;"
             + "};"
@@ -1437,7 +1484,9 @@ public final class YouzengCcbH5AssetHook {
             // ── 立即安装 document.body 级别 Observer，捕获 H5 框架写入余额的瞬间 ──
             + "window.__yzObs=new MutationObserver(function(){"
             // 如切换到账户总览等后端 mock 页面，自动断开
-            + "  if(document.body.textContent.indexOf('\\u8d22\\u5bcc\\u5168\\u666f')>=0){"
+            + "  if(document.body.textContent.indexOf('\\u8d22\\u5bcc\\u5168\\u666f')>=0"
+            + "    ||document.body.textContent.indexOf('\\u6570\\u5b57\\u4eba\\u6c11\\u5e01\\u94b1\\u5305')>=0"
+            + "    ||document.body.textContent.indexOf('\\u67e5\\u770b\\u94b1\\u5305\\u7f16\\u53f7')>=0){"
             + "    window.__yzObs.disconnect();window.__yzObs=null;return;"
             + "  }"
             + "  window.__yzReplace();"

@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
@@ -7,6 +8,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -644,6 +646,19 @@ static void *dex_thread_wrapper(void *a) {
     while (gDexLoading.load(std::memory_order_acquire)) {
         struct timespec ts = {0, 500'000};  // 0.5ms
         nanosleep(&ts, nullptr);
+    }
+    // ── 提升工作线程优先级，确保 DEX 解密快速完成 ──────────────────────
+    // 背景应用（bgAnr=true）的工作线程默认在小核低优先级运行。
+    // DEX 解密是 CPU 密集型任务；DH+0x491cc 在主线程等待工作线程完成，
+    // 若工作线程太慢则主线程超 bgAnr(~15s) → Android 终止进程。
+    // 用 SCHED_RR + 高优先级，推动调度器把线程放到大核高频运行。
+    {
+        struct sched_param sp{};
+        sp.sched_priority = sched_get_priority_max(SCHED_RR);
+        if (pthread_setschedparam(pthread_self(), SCHED_RR, &sp) != 0) {
+            // 降级：用 nice(-10) 也能显著提速
+            setpriority(PRIO_PROCESS, 0, -10);
+        }
     }
     auto *ta = static_cast<DexThreadArg *>(a);
     auto fn  = ta->fn;
@@ -3375,6 +3390,16 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                      is_accerr_kill ? "ACCERR-nonexec" : "null-kill",
                      pc - dh_bias, fault_addr, lr, gMainSuicideTries, real_ret);
                 if (real_ret > 0x10000UL) {
+                    // ── ACCERR probe 重定向：frame-chain（real_ret）是正确目标。
+                    // frame-chain（DH+0xa6680）是 probe-2 的触发点；LR（DH+0x9a7xxx）
+                    // 会让 DexHelper 在 probe 检查循环里循环触发 ACCERR，最终走 SIGBUS
+                    // 自杀路径。probe-2 触发后 h2ptr=0 的问题在 probe-2 处理里单独修复。
+                    if (is_accerr_kill) {
+                        gAutiaspFiredInDH    = true;
+                        gDhProbeForwardCount = 0;
+                        LOGI("ACCERR probe→DH+0x%lx (fc, via frame-chain): gAutiaspFiredInDH=true",
+                             real_ret - dh_bias);
+                    }
                     uc->uc_mcontext.pc = real_ret;
                     uc->uc_mcontext.regs[0] = 0;
                     return;
@@ -3395,6 +3420,10 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                         }
                         LOGI("DexHelper kill: frame-chain L2 ret=0x%lx", ret2);
                         if (ret2 > 0x10000UL) {
+                            if (is_accerr_kill) {
+                                gAutiaspFiredInDH    = true;
+                                gDhProbeForwardCount = 0;
+                            }
                             uc->uc_mcontext.pc = ret2;
                             uc->uc_mcontext.regs[0] = 0;
                             return;
@@ -3465,12 +3494,16 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
         bool pc_in_dh2 = (pc >= dh_base2 && pc < dh_end2);
         uintptr_t sp_check = static_cast<uintptr_t>(uc->uc_mcontext.sp);
         // Guard page check: fault is in a large range below SP (stack guard region)
-        // typical: SP - fault ≈ 8MB (full stack usage)
-        // use a generous range: 2MB to 16MB below SP
+        // CGB DH+0x491cc uses ~21MB stack probe, so upper bound must be > 21MB.
+        // Observed: sp=0x7fce71d950, fault=0x7fcdf26eb0 → sp-fault=0x14aaaa0 (~21.7MB)
+        // Use generous range: 1MB to 64MB below SP.
         bool fault_in_stack_guard = (sp_check > fault_addr
-                                     && (sp_check - fault_addr) > 0x200000UL
-                                     && (sp_check - fault_addr) < 0x1000000UL);
-        if (pc_in_dh2 && fault_in_stack_guard) {
+                                     && (sp_check - fault_addr) > 0x100000UL
+                                     && (sp_check - fault_addr) < 0x4000000UL);
+        // Also directly match the known CGB DH stackguard probe entry point.
+        // Handles cases where the range check fails (e.g., SP already updated by pre-indexed store).
+        bool is_known_probe_fn = (pc == dh_base2 + 0x491CCUL);
+        if (pc_in_dh2 && (fault_in_stack_guard || is_known_probe_fn)) {
             // Log instructions around pc
             uint32_t insns[8] = {};
             for (int i = 0; i < 8; i++)
@@ -3503,16 +3536,15 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                         LOGI("DH-stack-probe: fn_start=DH+0x%lx (== pc, no preceding RET found)",
                              pc - dh_base2);
                     }
-                    // Patch fn_start with MOV X0,1; RET（返回1=探测"成功"，DH继续初始化）
-                    // 注意：不能返回0，DH 会在 siglongjmp 后自旋等待探测返回非零。
-                    if (patch_ret1_at(reinterpret_cast<void*>(fn_start), "stackguard.probe.cgb.runtime")) {
-                        LOGI("DH-stack-probe: patched fn_start=DH+0x%lx with MOV X0,1;RET",
+                    // DH+0x491cc 也是自杀探测函数，同样 patch 成 ret0
+                    if (patch_ret0_at(reinterpret_cast<void*>(fn_start), "stackguard.probe.cgb.runtime")) {
+                        LOGI("DH-stack-probe: patched fn_start=DH+0x%lx with MOV X0,0;RET",
                              fn_start - dh_base2);
                     }
                 }
-                LOGI("DH-stack-probe: → skip probe, return to LR=0x%lx x0=1", lr2);
+                LOGI("DH-stack-probe: → skip probe, return to LR=0x%lx x0=0", lr2);
                 uc->uc_mcontext.pc      = lr2;
-                uc->uc_mcontext.regs[0] = 1;
+                uc->uc_mcontext.regs[0] = 0;
                 return;
             }
         }
@@ -3967,6 +3999,102 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                                  (uintptr_t)jbuf[11]);
                             *dflag = 1;
                         }
+                        // ── probe-2 修复 v1.50 ──────────────────────────────────
+                        // 解密 binary 分析结论（DexHelper_decrypted.so）：
+                        //   DH+0x47e44 = 真正的 probe 检测函数：
+                        //     1. 设置 DH+0xf2fd0 = 1（dflag）
+                        //     2. 调用 sigsetjmp(DH+0xf2fd8, 1)（PLT fcn.0002d150）
+                        //     3. 访问 ELF header → probe-1 ACCERR
+                        //     4. 返回时（DH+0x47ee8）**清零 DH+0xf2fd0 = 0**
+                        //   DH+0x47e08 = SIGSEGV handler：
+                        //     dflag!=0 → siglongjmp(DH+0xf2fd8, 1)
+                        //     dflag==0 → sigaction(SIGSEGV, old_sa at DH+0xf2fb0) → 恢复旧 handler
+                        //   DH+0x2b3d0 = 标准 libc siglongjmp 的 PLT stub（非自定义加密）
+                        //   h2ptr(DH+0xf2fb0) = old_sa 存储位置（由 DexHelper sigaction 保存）
+                        //
+                        // v1.49 crash 根因：h2ptr=0 路径设 gDhProbeForwardCount=1，siglongjmp
+                        //   后 DH+0x47e44 清零 dflag=0，gAutiaspFiredInDH 未清。14ms 后再次
+                        //   SIGSEGV（新 probe 或 DH 内部）→ 进入 "forward#1" 路径 →
+                        //   DH+0x47e08 被调用 dflag=0 → 安装 SIG_DFL(DH+0xf2fb0) → kill。
+                        //
+                        // 修复策略：
+                        //   1. 确保 dflag=1（已做）
+                        //   2. 改为通过 ucontext 跳到 DH+0x47e08（让 DH 自己调 siglongjmp）
+                        //   3. 清除 gAutiaspFiredInDH 和 gDhProbeForwardCount，防止 probe 结束后
+                        //      的 SIGSEGV 被错误转发给 DH+0x47e08（届时 dflag=0 → SIG_DFL install）
+                        {
+                            static constexpr uintptr_t kDHSigsegvHandlerOff = 0x47e08UL;
+                            uintptr_t dh_handler = dh + kDHSigsegvHandlerOff;
+                            LOGI("DH probe v1.50: dflag=%u h2ptr=0x%lx → redirect to DH+0x47e08"
+                                 " via ucontext (DH handles siglongjmp); clearing AUTIASP state",
+                                 (uint32_t)*dflag, (uintptr_t)*h2ptr);
+                            // 释放 DexHelper 门
+                            gDexLoading.store(false, std::memory_order_release);
+                            LOGI("AUTIASP-probe: DexHelper gate released (v1.50 path)");
+                            // 提升主线程调度优先级
+                            {
+                                struct sched_param sp_rr{};
+                                sp_rr.sched_priority = 1;
+                                int r = ::sched_setscheduler(0, SCHED_RR, &sp_rr);
+                                if (r != 0) ::setpriority(PRIO_PROCESS, 0, -15);
+                                cpu_set_t big;
+                                CPU_ZERO(&big);
+                                for (int _c = 4; _c <= 7; _c++) CPU_SET(_c, &big);
+                                int ra = ::sched_setaffinity(0, sizeof(big), &big);
+                                if (ra != 0) {
+                                    CPU_ZERO(&big);
+                                    for (int _c = 0; _c < 8; _c++) CPU_SET(_c, &big);
+                                    ::sched_setaffinity(0, sizeof(big), &big);
+                                }
+                                LOGI("AUTIASP-probe (v1.50): main thread SCHED_RR+big-core set");
+                            }
+                            // 持续将所有线程推到大核（15s 覆盖解密窗口）
+                            ::pthread_create(nullptr, nullptr, [](void*) -> void* {
+                                cpu_set_t big;
+                                CPU_ZERO(&big);
+                                for (int c = 4; c <= 7; c++) CPU_SET(c, &big);
+                                for (int iter = 0; iter < 300; iter++) {
+                                    DIR *td = opendir("/proc/self/task");
+                                    if (td) {
+                                        struct dirent *e;
+                                        while ((e = readdir(td)) != nullptr) {
+                                            if (e->d_name[0] == '.') continue;
+                                            pid_t tid2 = (pid_t)atoi(e->d_name);
+                                            if (tid2 > 0) ::sched_setaffinity(tid2, sizeof(big), &big);
+                                        }
+                                        closedir(td);
+                                    }
+                                    struct timespec ts{0, 50'000'000};
+                                    nanosleep(&ts, nullptr);
+                                }
+                                return nullptr;
+                            }, nullptr);
+                            // ── 关键：清除 AUTIASP 状态，防止 siglongjmp 后的 SIGSEGV 被
+                            //   错误转发（DH+0x47e44 返回时会清零 dflag，转发后 DH+0x47e08
+                            //   会安装 SIG_DFL 导致 kill 且无 HANDLER-ENTER）
+                            gAutiaspFiredInDH    = false;
+                            gDhProbeForwardCount = 0;
+                            // 跳到 DH+0x47e08：它检查 dflag（=1）→ 调 siglongjmp(DH+0xf2fd8, 1)
+                            // → 返回 DH+0x47e44（retval=1）→ probe 通过，继续初始化
+                            uc->uc_mcontext.pc = dh_handler;
+                            return;
+                        }
+                    }
+                    // ── dflag=0 防护（v1.50）────────────────────────────────────
+                    // 若 dflag=0（两次 probe 间隙、DH+0x47e44 已清零），转发给 DH+0x47e08
+                    // 会触发安装 SIG_DFL(DH+0xf2fb0) 的 kill 路径。此时不转发。
+                    {
+                        static constexpr uintptr_t kDHDetFlagOff2 = 0xf2fd0UL;
+                        volatile uint32_t *dflag2 =
+                            reinterpret_cast<volatile uint32_t*>(dh + kDHDetFlagOff2);
+                        if (*dflag2 == 0) {
+                            LOGI("AUTIASP-probe forward#%d: dflag=0 (between probes) → skip forward,"
+                                 " clear AUTIASP state to avoid SIG_DFL install",
+                                 gDhProbeForwardCount);
+                            gAutiaspFiredInDH    = false;
+                            gDhProbeForwardCount = 0;
+                            return;  // signal 保持原 pc，让系统正常处理（不会 re-deliver probe-2）
+                        }
                     }
                     uintptr_t pc_before = static_cast<uintptr_t>(uc->uc_mcontext.pc);
                     LOGI("AUTIASP-probe SIGSEGV pc=0x%lx: forward#%d to DH handler=DH+0x%lx",
@@ -3978,16 +4106,61 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                     // 注：DH worker 解密 DEX 在前，ART hook 在后；解密阶段释放是安全的。
                     gDexLoading.store(false, std::memory_order_release);
                     LOGI("AUTIASP-probe: DexHelper gate released (workers unblocked for decryption)");
-                    // ── DH 即将开始解密 ~100MB DEX，提升进程优先级确保在大核上运行 ──
-                    // 背景进程（bgAnr=true）默认运行在小核；提升优先级后调度器
-                    // 倾向将其迁移至大核（2-3x 更快），减少解密耗时，避免 ANR。
-                    // 失败时静默忽略（不影响功能）。
+                    // ── DH 即将开始解密 ~100MB DEX，提升主线程优先级确保在大核上运行 ──
+                    // CGB DH 在主线程同步解密 DEX（无 pthread worker），解密需 ~14s。
+                    // bgAnr=true 时 MIUI 把主线程限制在小核；必须强制 SCHED_RR + 大核亲和性。
+                    // SM8650 (Snapdragon 8 Gen 3) 大核：Core 4-7 (A720×3 + X4)。
                     {
-                        // nice -10：比普通应用（nice 0）高，但不超过音频线程（nice -16）
-                        ::setpriority(PRIO_PROCESS, 0, -10);
-                        // 也尝试 SCHED_BATCH 变为 SCHED_OTHER（如已是 SCHED_BATCH）
-                        struct sched_param sp_zero{};
-                        ::sched_setscheduler(0, SCHED_OTHER, &sp_zero);
+                        // 1. SCHED_RR + 最高优先级，绕过 MIUI bgAnr 节流
+                        struct sched_param sp_rr{};
+                        sp_rr.sched_priority = sched_get_priority_max(SCHED_RR);
+                        int r = ::sched_setscheduler(0, SCHED_RR, &sp_rr);
+                        if (r == 0) {
+                            LOGI("AUTIASP-probe: main thread → SCHED_RR pri=%d", sp_rr.sched_priority);
+                        } else {
+                            // fallback: nice -15 (接近实时，不超过音频 nice -16)
+                            ::setpriority(PRIO_PROCESS, 0, -15);
+                            LOGI("AUTIASP-probe: SCHED_RR failed (%s), fallback nice -15", strerror(errno));
+                        }
+                        // 2. 绑定大核 (Core 4-7)：SM8650 prime+perf 核在 CPU 4-7
+                        cpu_set_t cpus;
+                        CPU_ZERO(&cpus);
+                        for (int c = 4; c <= 7; c++) CPU_SET(c, &cpus);
+                        int ra = ::sched_setaffinity(0, sizeof(cpus), &cpus);
+                        if (ra == 0) {
+                            LOGI("AUTIASP-probe: main thread pinned to CPU 4-7 (big cores)");
+                        } else {
+                            // fallback: 允许所有核（至少去掉小核限制）
+                            CPU_ZERO(&cpus);
+                            for (int c = 0; c < 8; c++) CPU_SET(c, &cpus);
+                            ::sched_setaffinity(0, sizeof(cpus), &cpus);
+                            LOGI("AUTIASP-probe: big-core affinity failed (%s), restored all cores", strerror(errno));
+                        }
+                        // ── 持续将所有线程（含 DH clone() worker）推到大核 ──
+                        // DexHelper 可能通过 clone() 创建 worker 线程（不经过 pthread_create），
+                        // 这些线程在创建时继承旧的亲和性（可能是小核）。
+                        // 启动一个后台监控线程，每 50ms 对所有任务设置大核亲和性，
+                        // 持续 15 秒覆盖解密窗口。
+                        ::pthread_create(nullptr, nullptr, [](void*) -> void* {
+                            cpu_set_t big;
+                            CPU_ZERO(&big);
+                            for (int c = 4; c <= 7; c++) CPU_SET(c, &big);
+                            for (int iter = 0; iter < 300; iter++) {   // 300 × 50ms = 15s
+                                DIR *td = opendir("/proc/self/task");
+                                if (td) {
+                                    struct dirent *e;
+                                    while ((e = readdir(td)) != nullptr) {
+                                        if (e->d_name[0] == '.') continue;
+                                        pid_t tid = (pid_t)atoi(e->d_name);
+                                        if (tid > 0) ::sched_setaffinity(tid, sizeof(big), &big);
+                                    }
+                                    closedir(td);
+                                }
+                                struct timespec ts{0, 50'000'000};  // 50ms
+                                nanosleep(&ts, nullptr);
+                            }
+                            return nullptr;
+                        }, nullptr);
                     }
                     gDhProbeForwardCount++;
                     if (gDhOwnSigsegv.sa_flags & SA_SIGINFO) {
@@ -4942,13 +5115,18 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
 
     int ret = gOrigMprotect(addr, len, prot);
 
-    // 仅在 DexHelper 加载期间且目标包含 PROT_EXEC 时处理。
-    // 邮储没有 isHooked@0x32780（那里是函数中部的 STR）。先拆自毁，
-    // 只有该地址已经是函数序言时才改成 ret 0。
-    if (ret == 0 && gDexLoading.load(std::memory_order_acquire) &&
-        (prot & PROT_EXEC)) {
+    // ── 处理 DexHelper 页面解密事件 ──────────────────────────────────────────
+    // 触发条件：
+    //   • gDexLoading=true（正在加载阶段）：做全量 patch
+    //   • gDexLoading=false 但 bias 已知：probe 后 DexHelper 仍会逐步解密剩余
+    //     代码页（如含 DH+0x491cc 的页），此时必须重新 patch，否则解密覆盖我们
+    //     之前写入的 MOV X0,1;RET，导致主线程卡在原始函数体 → bgAnr。
+    bool mh_is_loading = gDexLoading.load(std::memory_order_acquire);
+    uintptr_t mh_bias  = gDexHelperBiasCache;
+    // 仅在知道 bias 或正在加载时且目标含 PROT_EXEC 时才继续
+    if (ret == 0 && (mh_is_loading || mh_bias != 0) && (prot & PROT_EXEC)) {
 
-        uintptr_t bias = gDexHelperBiasCache;
+        uintptr_t bias = mh_bias;
         if (bias == 0) {
             bias = so_bias(kDexHelperSo);
             if (bias != 0) gDexHelperBiasCache = bias;
@@ -4956,14 +5134,44 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
         uintptr_t a = reinterpret_cast<uintptr_t>(addr);
         if (bias != 0 && a >= bias && a < bias + 0x200000UL) {
             uintptr_t ih_addr = bias + kIsHookedOffset;
-            LOGI("mprotect hook: DexHelper exec addr=0x%lx len=0x%lx; probe@0x%lx",
-                 a, len, ih_addr);
+            LOGI("mprotect hook: DexHelper exec addr=0x%lx len=0x%lx; probe@0x%lx loading=%d",
+                 a, len, ih_addr, (int)mh_is_loading);
             if (proc_is_cgb()) {
+                // ── 一次性：DexHelper 首次 mprotect 时就提升所有线程优先级 ──────
+                // CGB DexHelper 在主线程同步解密 DEX（无 pthread worker）。
+                // bgAnr=true 时 MIUI 把整个进程限制在小核，解密慢导致 bgAnr。
+                // 在首次 mprotect 触发时（DexHelper 代码第一次可执行），对所有已有线程
+                // 设置大核亲和性 + nice -20，确保解密阶段在最快的核上运行。
+                static std::atomic<bool> sAffinitySet{false};
+                if (!sAffinitySet.exchange(true)) {
+                    // nice -20（最高 nice），需 CAP_SYS_NICE；失败则静默
+                    ::setpriority(PRIO_PROCESS, 0, -20);
+                    // 大核亲和性：同时对主线程（mprotect 在主线程调用）和所有其他线程设置
+                    cpu_set_t bigcores;
+                    CPU_ZERO(&bigcores);
+                    for (int c = 4; c <= 7; c++) CPU_SET(c, &bigcores);
+                    // 设置当前线程（主线程）
+                    ::sched_setaffinity(0, sizeof(bigcores), &bigcores);
+                    // 遍历 /proc/self/task/ 对所有线程设置
+                    DIR *task_dir = opendir("/proc/self/task");
+                    if (task_dir) {
+                        struct dirent *entry;
+                        while ((entry = readdir(task_dir)) != nullptr) {
+                            if (entry->d_name[0] == '.') continue;
+                            pid_t tid = (pid_t)atoi(entry->d_name);
+                            if (tid > 0) ::sched_setaffinity(tid, sizeof(bigcores), &bigcores);
+                        }
+                        closedir(task_dir);
+                    }
+                    LOGI("mprotect hook: early all-thread big-core affinity + nice -20 set");
+                }
+                // ── 仅在加载阶段做的初始化类 patch ──────────────────────────
                 // 广发银行（CGB）DexHelper：0x32780 是合法的 isHooked 函数入口。
                 // 解密完成后 mprotect PROT_EXEC 触发此 hook，此时正是 patch 的最佳时机。
                 // 注意：不能在此持 gPatchMu，否则 patch_ret0_at→mprotect_rwx→mprotect()
                 // 会再次进入本函数，试图加同一把锁，导致同线程自死锁。
                 // 用 gInMprotectHook = true 防止 patch_ret0_at 内的 mprotect 触发递归。
+                if (mh_is_loading) {
                 gInMprotectHook = true;
                 if (!gPatchedIsHooked) {
                     if (patch_ret0_at(reinterpret_cast<void*>(ih_addr), "isHooked.cgb.mprotect"))
@@ -5033,15 +5241,15 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                             gInMprotectHook = false;
                         }
                     }
-                    // 探测函数：patch 成 MOV X0,1;RET（返回1=探测"成功"，DH继续初始化）
-                    // DH+0x491CC 是栈 guard page 探测函数。
-                    // DH init 在 siglongjmp 后调用它，期望返回非零（表明探测通过）。
-                    // 如果返回0，DH 会自旋等待探测成功 → 100% CPU → ANR。
+                    // DH+0x491CC 是自杀探测函数（故意超大栈帧触发 SIGSEGV）：
+                    // patch 成 MOV X0,0;RET（返回0=探测"通过"，调用方 while(probe!=0) 退出）。
+                    // 不 patch 则原始代码立即 SIGSEGV（stack overflow suicide）→ 进程崩溃。
+                    // Java 侧 DEX 加载延迟通过提升 dex_thread_wrapper 工作线程优先级解决。
                     static const uintptr_t kCGBProbeFnOffsets[] = {
-                        0x491CCUL,  // stack-guard-page probe: return 1 = probe "succeeded"
+                        0x491CCUL,  // stack-guard suicide probe: return 0 = probe "passed"
                     };
                     static const char *kCGBProbeLabels[] = {
-                        "stackguard.probe.cgb.491cc.ret1",
+                        "stackguard.probe.cgb.491cc.ret0",
                     };
                     for (size_t i = 0; i < sizeof(kCGBProbeFnOffsets)/sizeof(kCGBProbeFnOffsets[0]); i++) {
                         uintptr_t off = kCGBProbeFnOffsets[i];
@@ -5050,12 +5258,55 @@ static int hooked_mprotect(void *addr, size_t len, int prot) {
                         uint32_t first = 0;
                         if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, sizeof(first))) {
                             if (first == 0xD65F03C0u || first == 0xD503201Fu) continue; // 已是RET/NOP
-                            if (first == 0x52800020u || first == 0xD2800020u) continue; // 已是MOV W0,1
+                            if (first == 0xD2800000u) continue; // 已是MOV W0,0
                             gInMprotectHook = true;
-                            patch_ret1_at(fn, label);
+                            patch_ret0_at(fn, label);
                             gInMprotectHook = false;
                         }
                     }
+                }
+                } // end if (mh_is_loading)
+
+                // ── 始终重新 patch 关键函数（无论 gDexLoading 是否已释放）──────
+                // DexHelper 在 probe longjmp 之后才解密包含 DH+0x491cc 等的页，
+                // 此时 gDexLoading == false，上面的初始化 patch 块不会运行。
+                // 我们在每次任意 DexHelper 页变 EXEC 时都重试，确保 patch 存活。
+                {
+                    gInMprotectHook = true;
+                    // isHooked：确保始终 ret0
+                    {
+                        void *fn = reinterpret_cast<void*>(ih_addr);
+                        uint32_t first = 0;
+                        if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, 4)) {
+                            if (first != 0xD65F03C0u && first != 0xD2800000u)
+                                patch_ret0_at(fn, "isHooked.cgb.reapply");
+                        }
+                    }
+                    // 探测函数 DH+0x491cc：确保始终 ret0
+                    {
+                        void *fn = reinterpret_cast<void*>(bias + 0x491CCUL);
+                        uint32_t first = 0;
+                        if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, 4)) {
+                            if (first != 0xD65F03C0u && first != 0xD2800000u)
+                                patch_ret0_at(fn, "stackguard.probe.cgb.491cc.ret0.reapply");
+                        }
+                    }
+                    // 自杀函数组：确保始终 ret0
+                    {
+                        static const uintptr_t kReapplyOffsets[] = {
+                            0xa6b90UL, 0x4A21CUL, 0x4A2ECUL, 0x41648UL, 0x41044UL,
+                            0x49D00UL, 0x491F8UL, 0x41710UL, 0x41060UL,
+                        };
+                        for (auto off : kReapplyOffsets) {
+                            void *fn = reinterpret_cast<void*>(bias + off);
+                            uint32_t first = 0;
+                            if (safe_read_bytes(reinterpret_cast<uintptr_t>(fn), &first, 4)) {
+                                if (first != 0xD65F03C0u && first != 0xD503201Fu && first != 0xD2800000u)
+                                    patch_ret0_at(fn, "suicide.cgb.reapply");
+                            }
+                        }
+                    }
+                    gInMprotectHook = false;
                 }
             } else {
                 // 工商等其它行：0x32780 落在函数中部，改 ret0 会让 JNI_OnLoad 中途返回，
@@ -5307,6 +5558,15 @@ static void *ishooked_race_patcher(void *) {
         struct timespec ts = {0, 250000}; // 250 μs
         nanosleep(&ts, nullptr);
     }
+    // 如果循环因 gDexLoading=false（probe 完成）退出但还没找到 bias，
+    // 用 mprotect hook 已经写入的 gDexHelperBiasCache 兜底。
+    // （probe 前 mprotect hook 已设置 gDexHelperBiasCache；release-acquire 确保可见性）
+    if (bias == 0) {
+        bias = gDexHelperBiasCache;
+        if (bias != 0) {
+            LOGI("race-patcher: using mprotect bias=0x%lx (loop exited early)", bias);
+        }
+    }
     LOGI("race-patcher: bias=0x%lx", bias);
     if (bias == 0) {
         LOGI("race-patcher: DexHelper not mapped, give up");
@@ -5345,6 +5605,51 @@ static void *ishooked_race_patcher(void *) {
             gInMprotectHook = false;
             LOGI("race-patcher: CGB done isHooked=%d suicide=%d",
                  (int)gPatchedIsHooked, (int)gPatchedSuicide);
+            // ── 持续监控 DH+0x491cc（probe 函数）──────────────────────────────
+            // DexHelper 在 siglongjmp 后才解密包含该函数的代码页；解密时会直接
+            // 覆盖我们在 mprotect hook 里写入的 patch（因为那时页是 PROT_RWX，
+            // DexHelper 不需要再调 mprotect，hook 感知不到）。
+            // 解决方案：此线程循环轮询，一旦字节被还原就立即重 patch，确保
+            // 主线程执行到 DH+0x491cc 时拿到的是 MOV W0,1;RET，而不是原始逻辑
+            // （原始逻辑会长时间阻塞 → bgAnr=true → 14s 后 Android 终止进程）。
+            {
+                // 顺带持续守护 isHooked / suicide 和 DH+0x491cc 探测函数
+                static const uintptr_t kGuardOffsets[] = {
+                    0x32780UL,   // isHooked  → ret0
+                    0xa6b90UL,   // detection → ret0
+                    0x4A21CUL,   // suicide #1 → ret0
+                    0x4A2ECUL,   // suicide #2 → ret0
+                    0x41648UL,   // suicide #3 → ret0
+                    0x41044UL,   // suicide #4 → ret0
+                    0x49D00UL,   // suicide #5 → ret0
+                    0x491F8UL,   // suicide #6 → ret0
+                    0x491CCUL,   // stackguard probe → ret0
+                };
+                static const int kGuardCount =
+                    (int)(sizeof(kGuardOffsets) / sizeof(kGuardOffsets[0]));
+
+                // 监控最多 12 秒（12000 × 1ms）；bgAnr 超时 ~15s，留足余量
+                for (int pw = 0; pw < 12000; pw++) {
+                    // 检查 isHooked / suicide
+                    for (int gi = 0; gi < kGuardCount; gi++) {
+                        uintptr_t addr = bias + kGuardOffsets[gi];
+                        uint32_t first = 0;
+                        if (safe_read_bytes(addr, &first, 4)) {
+                            uint32_t ret0 = 0xD2800000u;
+                            uint32_t nop  = 0xD503201Fu;
+                            uint32_t ret  = 0xD65F03C0u;
+                            if (first != ret0 && first != nop && first != ret) {
+                                gInMprotectHook = true;
+                                patch_ret0_at(reinterpret_cast<void*>(addr), "guard.cgb.watcher");
+                                gInMprotectHook = false;
+                            }
+                        }
+                    }
+                    struct timespec ts2 = {0, 1'000'000};  // 1ms
+                    nanosleep(&ts2, nullptr);
+                }
+                LOGI("race-watcher: done (12s elapsed)");
+            }
             return nullptr;
         }
         struct timespec ts = {0, 500000};  // 500 μs

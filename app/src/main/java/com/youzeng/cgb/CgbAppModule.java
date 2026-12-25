@@ -43,5 +43,11 @@ public final class CgbAppModule implements AppModule {
         if (CgbConfig.ENABLE_BYPASS_NATIVE) {
             YouzengBankBypassHook.install(lpparam);
         }
+        if (CgbConfig.ENABLE_RPC_MOCK) {
+            YouzengCgbRpcHook.install(lpparam);
+        }
+        if (CgbConfig.ENABLE_SCREEN_CAPTURE) {
+            YouzengCgbScreenCaptureHook.install(lpparam);
+        }
     }
 }

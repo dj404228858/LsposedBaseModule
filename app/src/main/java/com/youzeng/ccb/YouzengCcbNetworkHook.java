@@ -40,6 +40,9 @@ public final class YouzengCcbNetworkHook {
             new java.util.concurrent.ConcurrentHashMap<>();
     // 最后一次捕获的明文（顺序请求兜底）
     private static volatile String LAST_GM_PLAIN = "";
+    /** 资产总览上一份已替换报文。刷新时转发失败就沿用，避免上游 Swtc_StCd=2 把余额画成 --。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> OVERVIEW_BODY =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private static final class FwdCtx {
         final String txcode;
@@ -499,15 +502,52 @@ public final class YouzengCcbNetworkHook {
         }
         String action = fw.optString("action", "passthrough");
         log("[FORWARD] ccb gm action=" + action + " tx=" + txcode);
-        if (!"replace".equals(action)) {
-            return;
-        }
-        String body = fw.optString("body", "");
+        String body = resolveReplaceBody(fw, txcode);
         if (body.isEmpty()) {
             return;
         }
         XposedHelpers.setObjectField(dec, "data", body);
-        log("[FORWARD] ccb gm replaced tx=" + txcode + " bodyLen=" + body.length());
+        log("[FORWARD] ccb gm " + ("replace".equals(action) ? "replaced" : "reused")
+                + " tx=" + txcode + " bodyLen=" + body.length());
+    }
+
+    private static boolean isAssetOverviewTx(String txcode) {
+        String tx = txcode == null ? "" : txcode.trim().toUpperCase();
+        return "SJZC45".equals(tx) || "SJZC46".equals(tx) || "SJZC47".equals(tx);
+    }
+
+    /**
+     * 成功替换时记住资产总览报文。转发出错时继续用这份，
+     * 上游 Swtc_StCd=2 会让总资产保持 --。
+     */
+    private static String resolveReplaceBody(JSONObject fw, String txcode) {
+        if (fw == null) {
+            return "";
+        }
+        String action = fw.optString("action", "passthrough");
+        String body = fw.optString("body", "");
+        String tx = txcode == null ? "" : txcode.trim().toUpperCase();
+        if ("replace".equals(action) && body != null && !body.isEmpty()) {
+            if (isAssetOverviewTx(tx)) {
+                OVERVIEW_BODY.put(tx, body);
+            }
+            return body;
+        }
+        String err = fw.optString("error", "");
+        if (err != null && !err.isEmpty() && isAssetOverviewTx(tx)) {
+            String cached = OVERVIEW_BODY.get(tx);
+            if (cached != null && !cached.isEmpty()) {
+                log("[FORWARD] ccb overview keep tx=" + tx + " err=" + trimFwdErr(err));
+                return cached;
+            }
+            log("[FORWARD] ccb overview miss tx=" + tx + " err=" + trimFwdErr(err));
+        }
+        return "";
+    }
+
+    private static String trimFwdErr(String err) {
+        String t = err.replace('\n', ' ').trim();
+        return t.length() > 160 ? t.substring(0, 160) : t;
     }
 
     private static String txcodeFromJson(String data) {
@@ -584,16 +624,14 @@ public final class YouzengCcbNetworkHook {
         if (CcbConfig.ENABLE_HTTP_HOOK_LOG_CONSOLE) {
             log("[FORWARD] ccb action=" + action + " tx=" + txcode + " url=" + url);
         }
-        if (!"replace".equals(action)) {
-            return;
-        }
-        String body = fw.optString("body", "");
+        String body = resolveReplaceBody(fw, txcode);
         if (body.isEmpty()) {
             return;
         }
         param.args[0] = body;
         if (CcbConfig.ENABLE_HTTP_HOOK_LOG_CONSOLE) {
-            log("[FORWARD] ccb replaced tx=" + txcode + " bodyLen=" + body.length());
+            log("[FORWARD] ccb " + ("replace".equals(action) ? "replaced" : "reused")
+                    + " tx=" + txcode + " bodyLen=" + body.length());
         }
     }
 
@@ -617,10 +655,7 @@ public final class YouzengCcbNetworkHook {
         if (CcbConfig.ENABLE_HTTP_HOOK_LOG_CONSOLE) {
             log("[FORWARD] ccb action=" + action + " tx=" + txcode + " url=" + url);
         }
-        if (!"replace".equals(action)) {
-            return;
-        }
-        String body = fw.optString("body", "");
+        String body = resolveReplaceBody(fw, txcode);
         if (body.isEmpty() || target == null) {
             return;
         }
@@ -628,7 +663,8 @@ public final class YouzengCcbNetworkHook {
             Method m = target.getClass().getMethod(setter, String.class);
             m.invoke(target, body);
             if (CcbConfig.ENABLE_HTTP_HOOK_LOG_CONSOLE) {
-                log("[FORWARD] ccb replaced tx=" + txcode + " bodyLen=" + body.length());
+                log("[FORWARD] ccb " + ("replace".equals(action) ? "replaced" : "reused")
+                        + " tx=" + txcode + " bodyLen=" + body.length());
             }
         } catch (Throwable t) {
             log("[-] ccb setString: " + t);

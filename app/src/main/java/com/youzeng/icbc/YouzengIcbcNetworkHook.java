@@ -16,7 +16,10 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.zip.GZIPInputStream;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -37,6 +40,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class YouzengIcbcNetworkHook {
 
     private static final String ANALYZE_OP = "clientNew_AccountAnalyzeLineOp";
+    /**
+     * 这些响应在银行自己的网络拦截器里就会被拆开缓存。
+     * 应用拦截器里再换正文，图和分类排行仍读缓存里的真实数。
+     */
+    private static final Set<String> EARLY_OPS = new HashSet<>(Arrays.asList(
+            ANALYZE_OP,
+            "clientNew_AccountQueryDetailOp",
+            "clientNew_RevenueAndExpenseOp"
+    ));
 
     private static volatile boolean networkHooksInstalled = false;
     private static volatile boolean appGuardHooksInstalled = false;
@@ -322,8 +334,8 @@ public final class YouzengIcbcNetworkHook {
         // 正常发出请求。分析接口同时走网络拦截器，这里把操作名留给它。
         Method proceed = chain.getClass().getMethod("proceed", XposedHelpers.findClass("okhttp3.Request", cl));
         String opName = operationName(reqBody);
-        boolean analyze = ANALYZE_OP.equals(opName);
-        if (analyze) {
+        boolean early = EARLY_OPS.contains(opName);
+        if (early) {
             CURRENT_OP.set(opName);
             CURRENT_URL.set(url);
             CURRENT_REQ.set(reqBody);
@@ -335,7 +347,7 @@ public final class YouzengIcbcNetworkHook {
             Throwable cause = e.getCause();
             throw cause != null ? cause : e;
         } finally {
-            if (analyze) {
+            if (early) {
                 CURRENT_OP.remove();
                 CURRENT_URL.remove();
                 CURRENT_REQ.remove();
@@ -479,6 +491,7 @@ public final class YouzengIcbcNetworkHook {
             }
         });
 
+        installNetworkInterceptor(cl, builderCls);
         log("[+] okhttp3.OkHttpClient$Builder hooked (icbc forward interceptor)");
     }
 
@@ -553,7 +566,8 @@ public final class YouzengIcbcNetworkHook {
             Throwable cause = e.getCause();
             throw cause != null ? cause : e;
         }
-        if (!ANALYZE_OP.equals(CURRENT_OP.get())) {
+        String op = CURRENT_OP.get();
+        if (op == null || !EARLY_OPS.contains(op)) {
             return resp;
         }
         try {
@@ -563,6 +577,7 @@ public final class YouzengIcbcNetworkHook {
             }
             String url = CURRENT_URL.get() == null ? "" : CURRENT_URL.get();
             String reqBody = CURRENT_REQ.get() == null ? "" : CURRENT_REQ.get();
+            YouzengIcbcAnalyzeChartHook.rememberSource(url, reqBody, plain);
             JSONObject fw = YouzengForwardClient.forward("icbc", url, "", reqBody, plain, "");
             if ("replace".equals(fw.optString("action"))) {
                 String mockBody = fw.optString("body", "");
@@ -573,7 +588,7 @@ public final class YouzengIcbcNetworkHook {
                     } catch (Throwable ignored) {
                     }
                     YouzengIcbcAnalyzeChartHook.remember(mockBody);
-                    log("[analyze] network replace bodyLen=" + mockBody.length());
+                    log("[analyze] network replace op=" + op + " bodyLen=" + mockBody.length());
                     return rebuilt;
                 }
             }

@@ -7,6 +7,8 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="com.youzeng.permission.UPDATE_DID" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <queries>
         <package android:name="com.yitong.mbank.psbc" />
@@ -67,6 +69,17 @@
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />
+
+        <!-- FileProvider：供系统包安装器读取下载好的 APK -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.youzeng.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_provider_paths" />
+        </provider>
 
         <receiver
             android:name=".LsposedScopeReceiver"

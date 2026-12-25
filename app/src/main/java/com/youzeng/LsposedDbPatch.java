@@ -80,6 +80,11 @@ public final class LsposedDbPatch {
                             + "VALUES (?, ?, 0)",
                     new String[]{MODULE, pkg});
         }
+        // 系统框架 (android)：用于延长 DexHelper 壳初始化期间的 ANR 超时
+        db.execSQL(
+                "INSERT OR REPLACE INTO scope(module_pkg_name, app_pkg_name, user_id) "
+                        + "VALUES (?, 'android', 0)",
+                new String[]{MODULE});
     }
 
     private static boolean moduleRegistered(SQLiteDatabase db) {
