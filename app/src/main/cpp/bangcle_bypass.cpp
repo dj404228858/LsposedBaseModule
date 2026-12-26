@@ -637,6 +637,9 @@ void try_patch_mp(void *handle) {
 // ─── pthread_create hook（保留但改为辅助机制，主防线改为 SIGSEGV handler） ──
 // gDexHelperBiasCache 前移：my_pthread_create 需要在 install_sigsegv_handler 之前用到
 static uintptr_t gDexHelperBiasCache = 0;
+
+// 前向声明（定义在文件后段）
+static void unhook_pthread_create();
 static std::atomic<bool> gDhSigsegvBlocked{false};
 static std::atomic<bool> gDexLoading{false};
 
@@ -3407,7 +3410,8 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                         LOGI("ACCERR probe v1.51: dflag=%u → redirect to DH+0x47e08 "
                              "(skip frame-chain; DH handles siglongjmp to DH+0x47e44 retval=1)",
                              (uint32_t)*dflag_p2);
-                        // 释放 DexHelper 门
+                        // 释放 DexHelper 门（先 unhook pthread_create 防止 DexHelper 反检测）
+                        unhook_pthread_create();
                         gDexLoading.store(false, std::memory_order_release);
                         LOGI("ACCERR probe v1.51: gate released");
                         // 提升主线程调度优先级 + 大核亲和性
@@ -4100,7 +4104,8 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                             LOGI("DH probe v1.50: dflag=%u h2ptr=0x%lx → redirect to DH+0x47e08"
                                  " via ucontext (DH handles siglongjmp); clearing AUTIASP state",
                                  (uint32_t)*dflag, (uintptr_t)*h2ptr);
-                            // 释放 DexHelper 门
+                            // 释放 DexHelper 门（先 unhook）
+                            unhook_pthread_create();
                             gDexLoading.store(false, std::memory_order_release);
                             LOGI("AUTIASP-probe: DexHelper gate released (v1.50 path)");
                             // 提升主线程调度优先级
@@ -4176,6 +4181,7 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
                     // 若不释放，DH 的多线程 DEX 解密 worker 被 dex_thread_wrapper 阻塞，
                     // 主线程忙等 worker → 100% CPU 自旋 → ANR（"failed to complete startup"）。
                     // 注：DH worker 解密 DEX 在前，ART hook 在后；解密阶段释放是安全的。
+                    unhook_pthread_create();
                     gDexLoading.store(false, std::memory_order_release);
                     LOGI("AUTIASP-probe: DexHelper gate released (workers unblocked for decryption)");
                     // ── DH 即将开始解密 ~100MB DEX，提升主线程优先级确保在大核上运行 ──
@@ -4256,6 +4262,7 @@ static void dexhelper_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
             // 主线程自毁会把 SP/LR 清零。不改 DexHelper 代码（改了会被 syscall SIGKILL）。
             // 先回到检测分支的另一侧，让 JNI_OnLoad 把真正的 Application 解出来。
             if (try_continue_past_inline_suicide(uc, fault_addr)) {
+                unhook_pthread_create();
                 gDexLoading.store(false, std::memory_order_release);
                 return;
             }
@@ -6257,6 +6264,9 @@ Java_com_youzeng_ccb_CcbNativeBridge_installBangcleBypass(JNIEnv *, jclass) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_youzeng_hook_NativeBypassBridge_releaseDexGate(JNIEnv *, jclass) {
+    // 先 unhook pthread_create，让 DexHelper 的反 hook 检测看到干净字节
+    // 防止 watchdog 线程启动后扫到 trampoline（LDR X17/BR X17）触发自毁
+    unhook_pthread_create();
     gDexLoading.store(false, std::memory_order_release);
     LOGI("DexHelper load gate released");
 }
