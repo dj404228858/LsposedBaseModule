@@ -1,5 +1,6 @@
 package com.youzeng
 
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,166 +13,313 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.youzeng.hook.YouzengConfig
 import com.youzeng.ui.theme.YouzengTheme
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
-    private val rootStatus = mutableStateOf("界面就绪后将申请 Root 权限…")
-    private val rootGranted = mutableStateOf(false)
-    private var suRequesting = false
+
+    // ── Root 状态 ──────────────────────────────────────────────────────────
+    private val rootGranted  = mutableStateOf(false)
+    private val rootHint     = mutableStateOf("界面就绪，准备申请 Root 权限…")
+    @Volatile private var suRequesting = false
+
+    // ── 环境状态 ───────────────────────────────────────────────────────────
+    private val envStatus     = mutableStateOf("等待 Root 授权后检测…")
+    private val lsposedOk     = mutableStateOf(false)
+    private val lsposedActive = mutableStateOf(false)
+    private val installing    = mutableStateOf(false)
+    private val installLog    = mutableStateOf("")
+    private val needReboot    = mutableStateOf(false)
+
+    // ── Zygisk Nateng 状态 ─────────────────────────────────────────────────
+    private val natengInstalled   = mutableStateOf(false)
+    private val natengInstalling  = mutableStateOf(false)
+    private val natengLog         = mutableStateOf("")
+    private val natengNeedReboot  = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // 读到已保存的 did 再回写并通知银行 App。没保存过时不要把默认 1001 写进配置。
+
+        // 读取已保存的 did（设备编号），供界面 OutlinedTextField 使用
         val storedDid = YouzengModulePrefsStore.loadStoredDid(this)
-        val initialDid = storedDid ?: YouzengConfig.DEFAULT_MOCK_DEVICE_DID
         if (storedDid != null) {
             YouzengModulePrefsStore.saveDid(this, storedDid)
         }
+
         setContent {
             YouzengTheme {
+                val initialDid = storedDid ?: com.youzeng.hook.YouzengConfig.DEFAULT_MOCK_DEVICE_DID
                 var deviceDid by remember { mutableStateOf(initialDid) }
                 var savedHint by remember { mutableStateOf(false) }
-                var logHint by remember { mutableStateOf("") }
-                var clearingLogs by remember { mutableStateOf(false) }
-                var clearTicket by remember { mutableIntStateOf(0) }
-                val suHint by rootStatus
-                val suOk by rootGranted
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                val suHint       by rootHint
+                val suOk         by rootGranted
+                val envTxt       by envStatus
+                val lsOk         by lsposedOk
+                val lsActive     by lsposedActive
+                val busy         by installing
+                val log          by installLog
+                val reboot       by needReboot
+                val natengOk     by natengInstalled
+                val natengBusy   by natengInstalling
+                val natengTxt    by natengLog
+                val natengReboot by natengNeedReboot
+
+                Scaffold(modifier = Modifier.fillMaxSize()) { inner ->
                     Column(
                         modifier = Modifier
-                            .padding(innerPadding)
-                            .padding(24.dp)
+                            .padding(inner)
+                            .padding(16.dp)
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(suHint)
-                        if (!suOk) {
-                            Button(
-                                onClick = { requestRoot(force = true) },
+
+                        Text("平安喜乐插件", style = MaterialTheme.typography.headlineMedium)
+                        Text(
+                            "DEX 注入测试工具 · 目标：广发银行",
+                            style = MaterialTheme.typography.bodySmall,
+                            color  = MaterialTheme.colorScheme.secondary
+                        )
+
+                        // ── Root 状态卡 ────────────────────────────────────
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (suOk)
+                                    MaterialTheme.colorScheme.primaryContainer
+                                else
+                                    MaterialTheme.colorScheme.errorContainer
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    if (suOk) "✅ Root 已授权" else "⚠️ Root 未授权",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(suHint, style = MaterialTheme.typography.bodySmall)
+                                if (!suOk) {
+                                    Button(
+                                        onClick = { requestRoot(force = true) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("申请 Root 权限") }
+                                }
+                            }
+                        }
+
+                        // ── LSPosed 环境卡 ────────────────────────────────
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = when {
+                                    lsActive -> MaterialTheme.colorScheme.primaryContainer
+                                    lsOk     -> MaterialTheme.colorScheme.secondaryContainer
+                                    else     -> MaterialTheme.colorScheme.errorContainer
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    when {
+                                        lsActive -> "✅ LSPosed 已激活"
+                                        lsOk     -> "⚠️ LSPosed 已安装，需重启激活"
+                                        else     -> "❌ LSPosed 未安装"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(envTxt, style = MaterialTheme.typography.bodySmall)
+
+                                // 安装按钮（未安装 + Root 已授权 + 未在安装中）
+                                if (!lsOk && suOk && !busy) {
+                                    Button(
+                                        onClick  = { startInstall() },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("自动安装 LSPosed 环境") }
+                                }
+
+                                if (busy) {
+                                    Text(
+                                        "安装中，请稍候…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+
+                                if (log.isNotEmpty()) {
+                                    Text(log, style = MaterialTheme.typography.bodySmall)
+                                }
+
+                                if (reboot) {
+                                    Button(
+                                        onClick  = { LsposedInstaller.rebootAsync(null) },
+                                        colors   = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("立即重启手机") }
+                                }
+
+                                if (lsOk && !lsActive && !reboot) {
+                                    OutlinedButton(
+                                        onClick  = { LsposedInstaller.rebootAsync(null) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) { Text("重启以激活 LSPosed") }
+                                }
+                            }
+                        }
+
+                        // ── Zygisk Nateng 装配卡 ──────────────────────────
+                        if (suOk) {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = when {
+                                        natengOk   -> MaterialTheme.colorScheme.primaryContainer
+                                        else       -> MaterialTheme.colorScheme.surfaceVariant
+                                    }
+                                ),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("重新申请 Root")
-                            }
-                        }
-                        Text(
-                            "对接 mock_api_server 时使用的设备编号（did），需与后台 device_registry 中一致。当前业务：邮储银行、建设银行。"
-                        )
-                        OutlinedTextField(
-                            value = deviceDid,
-                            onValueChange = {
-                                deviceDid = it
-                                savedHint = false
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("设备 ID（did）") },
-                            singleLine = true
-                        )
-                        Button(
-                            onClick = {
-                                YouzengModulePrefsStore.saveDid(this@MainActivity, deviceDid)
-                                savedHint = true
-                            }
-                        ) {
-                            Text("保存")
-                        }
-                        if (savedHint) {
-                            Text(
-                                "已保存。请强行停止对应银行 App 后再打开；若已在运行，一般下一次网络请求就会用新 did。"
-                            )
-                        }
-                        Text("导出日志前先清空 LSPosed 模块日志和历史日志，避免保存出来的文件过大。")
-                        Button(
-                            onClick = {
-                                if (!suOk) {
-                                    logHint = "请先授权 Root，再清理 LSPosed 日志。"
-                                    requestRoot(force = true)
-                                    return@Button
-                                }
-                                val ticket = clearTicket + 1
-                                clearTicket = ticket
-                                clearingLogs = true
-                                logHint = "正在清理 LSPosed 日志…"
-                                window.decorView.postDelayed({
-                                    if (clearTicket == ticket && clearingLogs) {
-                                        clearingLogs = false
-                                        logHint = "清理没有完成。请确认 Root 已授权后再点一次。"
-                                    }
-                                }, 20000L)
-                                LsposedScopeCli.clearLsposedLogs { _, message ->
-                                    runOnUiThread {
-                                        if (clearTicket != ticket) {
-                                            return@runOnUiThread
-                                        }
-                                        clearingLogs = false
-                                        logHint = message
-                                    }
-                                }
-                            },
-                            enabled = !clearingLogs,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(if (clearingLogs) "正在清理…" else "清理 LSP 日志")
-                        }
-                        if (logHint.isNotEmpty()) {
-                            Text(logHint)
-                        }
-                        val pkgInfo = packageManager.getPackageInfo(packageName, 0)
-                        val localVersionName = pkgInfo.versionName ?: ""
-                        val localVersionCode = if (android.os.Build.VERSION.SDK_INT >= 28) {
-                            pkgInfo.longVersionCode.toInt()
-                        } else {
-                            @Suppress("DEPRECATION")
-                            pkgInfo.versionCode
-                        }
-                        var updating by remember { mutableStateOf(false) }
-                        var updateHint by remember { mutableStateOf("") }
-                        Text("当前版本 $localVersionName（$localVersionCode）。点自动更新后，如服务器有更高版本会直接下载并安装。")
-                        Button(
-                            onClick = {
-                                if (!suOk) {
-                                    updateHint = "请先授权 Root，再点自动更新。"
-                                    requestRoot(force = true)
-                                    return@Button
-                                }
-                                updating = true
-                                updateHint = "正在检查新版本…"
-                                YouzengPluginUpdater.checkAndUpdate(
-                                    this@MainActivity,
-                                    suOk,
-                                    object : YouzengPluginUpdater.Callback {
-                                        override fun onProgress(message: String) {
-                                            runOnUiThread { updateHint = message }
-                                        }
+                                Column(
+                                    Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        if (natengOk) "✅ Nateng 已装配（Zygisk 原生引擎）"
+                                        else          "🔧 Nateng — Zygisk 原生引擎（未装配）",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        if (natengOk)
+                                            "无需 LSPosed，银行 App 启动即绕过 DexHelper 检测。"
+                                        else
+                                            "独立 Zygisk 模块，不依赖 LSPosed，可与 LSPosed 版共存。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color  = MaterialTheme.colorScheme.secondary
+                                    )
 
-                                        override fun onDone(ok: Boolean, message: String) {
-                                            runOnUiThread {
-                                                updating = false
-                                                updateHint = message
-                                            }
+                                    if (!natengBusy && !natengReboot) {
+                                        Button(
+                                            onClick  = { startNatengInstall() },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(if (natengOk) "重新装配 Nateng" else "装配 Nateng")
                                         }
                                     }
-                                )
-                            },
-                            enabled = !updating,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(if (updating) "正在更新…" else "自动更新")
+
+                                    if (natengBusy) {
+                                        Text(
+                                            "装配中，请稍候…",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+
+                                    if (natengTxt.isNotEmpty()) {
+                                        Text(natengTxt, style = MaterialTheme.typography.bodySmall)
+                                    }
+
+                                    if (natengReboot) {
+                                        Button(
+                                            onClick  = { ZygiskNatengInstaller.rebootAsync(null) },
+                                            colors   = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.error
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) { Text("立即重启以激活 Nateng") }
+                                    }
+                                }
+                            }
                         }
-                        if (updateHint.isNotEmpty()) {
-                            Text(updateHint)
+
+                        // ── 注入说明 ──────────────────────────────────────
+                        if (lsActive) {
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        "DEX 注入测试",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        "请打开广发银行 App，然后用 ADB 过滤日志：",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Text(
+                                        "adb logcat -s YOUZENG_PAYLOAD DexInjector",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                        color      = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        "看到「DEX 注入成功」即验证完成。",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+
+                        // ── 设备编号（did）配置 ────────────────────────────
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "设备编号（did）",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    "对接 mock_api_server 时使用的设备编号，需与后台 device_registry 中一致。当前业务：邮储银行、建设银行。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color  = MaterialTheme.colorScheme.secondary
+                                )
+                                OutlinedTextField(
+                                    value = deviceDid,
+                                    onValueChange = {
+                                        deviceDid = it
+                                        savedHint = false
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("设备 ID（did）") },
+                                    singleLine = true
+                                )
+                                Button(
+                                    onClick = {
+                                        YouzengModulePrefsStore.saveDid(this@MainActivity, deviceDid)
+                                        savedHint = true
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("保存") }
+                                if (savedHint) {
+                                    Text(
+                                        "已保存。请强行停止对应银行 App 后再打开；若已在运行，一般下一次网络请求就会用新 did。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color  = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -181,32 +329,135 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        // 从 KernelSU 授权页回来时窗口会重新获得焦点。上次失败后必须再申请一次，不能要求用户重启插件。
         if (hasFocus && !rootGranted.value && !suRequesting) {
             requestRoot(force = false)
         }
     }
 
+    // ── Root 申请（仅检查权限，不触发 scope 修补，避免触发 LSPosed 重启）──────
+
     private fun requestRoot(force: Boolean) {
-        if (suRequesting) {
-            return
-        }
-        if (!force && rootGranted.value) {
-            return
-        }
+        if (suRequesting) return
+        if (!force && rootGranted.value) return
         suRequesting = true
-        if (!rootGranted.value) {
-            rootStatus.value = "正在申请 Root 权限，请在 Magisk 弹窗中点允许；KernelSU 请到超级用户里打开 uu168。"
-        }
-        val started = LsposedScopeCli.requestSuThenApply(this, force) { granted, message ->
+        rootHint.value = "正在申请 Root 权限，请在弹窗中允许…"
+
+        Thread {
+            android.util.Log.i("youzeng-scope", "requestRoot: checking su…")
+            val granted = try {
+                val proc = ProcessBuilder("su", "-c", "id")
+                    .redirectErrorStream(true).start()
+                val out = proc.inputStream.bufferedReader().readText()
+                proc.waitFor(30, TimeUnit.SECONDS)
+                android.util.Log.i("youzeng-scope", "su id out=$out")
+                out.contains("uid=0")
+            } catch (e: Exception) {
+                android.util.Log.w("youzeng-scope", "su check failed", e)
+                false
+            }
+            // 保存授权状态供广播接收器用
+            getSharedPreferences("youzeng_root", Context.MODE_PRIVATE)
+                .edit().putBoolean("su_granted", granted).apply()
+
             runOnUiThread {
                 suRequesting = false
                 rootGranted.value = granted
-                rootStatus.value = message
+                rootHint.value = if (granted)
+                    "Root 已授权（KernelSU/Magisk）"
+                else
+                    "未获得 Root。请在 KernelSU→超级用户 或 Magisk→超级用户 中给本 App 授权后返回。"
+                if (granted) checkEnv()
             }
-        }
-        if (!started) {
-            suRequesting = false
-        }
+        }.start()
+    }
+
+    // ── 环境检测 ───────────────────────────────────────────────────────────
+
+    private fun checkEnv() {
+        envStatus.value = "正在检测环境…"
+        Thread {
+            val lsInstalled = LsposedInstaller.isInstalled()
+            val lsActive    = if (lsInstalled) LsposedInstaller.isActive() else false
+            val natengOk    = ZygiskNatengInstaller.isInstalled()
+            runOnUiThread {
+                lsposedOk.value       = lsInstalled
+                lsposedActive.value   = lsActive
+                natengInstalled.value = natengOk
+                envStatus.value = when {
+                    lsActive    -> "LSPosed 守护进程运行中，注入功能就绪。"
+                    lsInstalled -> "LSPosed 模块已安装，重启后激活。"
+                    else        -> "未检测到 LSPosed，点击下方按钮自动安装。"
+                }
+            }
+        }.start()
+    }
+
+    // ── 安装流程 ───────────────────────────────────────────────────────────
+
+    private fun startInstall() {
+        installing.value = true
+        installLog.value = "开始安装流程…"
+        needReboot.value = false
+
+        LsposedInstaller.installAsync(this, object : LsposedInstaller.Callback {
+            override fun onProgress(message: String) {
+                runOnUiThread { installLog.value = message }
+            }
+            override fun onDone(success: Boolean, message: String) {
+                runOnUiThread {
+                    installing.value = false
+                    installLog.value = message
+                    if (success) {
+                        needReboot.value = true
+                        lsposedOk.value  = true
+                        envStatus.value  = "安装成功！请重启手机以激活 LSPosed。"
+                        // 安装成功后一并修补 scope（此时 lspd 还没启动，不会触发软重启）
+                        patchScopeInBackground()
+                    }
+                }
+            }
+        })
+    }
+
+    // ── Nateng 装配 ───────────────────────────────────────────────────────
+
+    private fun startNatengInstall() {
+        natengInstalling.value = true
+        natengLog.value        = "开始装配…"
+        natengNeedReboot.value = false
+
+        ZygiskNatengInstaller.installAsync(this, object : ZygiskNatengInstaller.Callback {
+            override fun onProgress(message: String) {
+                runOnUiThread { natengLog.value = message }
+            }
+            override fun onDone(success: Boolean, message: String) {
+                runOnUiThread {
+                    natengInstalling.value = false
+                    natengLog.value        = message
+                    if (success) {
+                        natengInstalled.value  = true
+                        natengNeedReboot.value = true
+                    }
+                }
+            }
+        })
+    }
+
+    /** 在后台修补 LSPosed scope，仅在安装完成后调用一次 */
+    private fun patchScopeInBackground() {
+        Thread {
+            try {
+                val apk  = packageCodePath
+                val cls  = LsposedDbPatch::class.java.name
+                val proc = ProcessBuilder("su", "-c",
+                    "CLASSPATH='$apk' /system/bin/app_process /system/bin $cls")
+                    .redirectErrorStream(true).start()
+                val out  = proc.inputStream.bufferedReader().readText()
+                proc.waitFor(15, TimeUnit.SECONDS)
+                android.util.Log.i("youzeng-scope", "post-install scope patch: $out")
+            } catch (e: Exception) {
+                android.util.Log.w("youzeng-scope", "scope patch failed", e)
+            }
+        }.start()
     }
 }
