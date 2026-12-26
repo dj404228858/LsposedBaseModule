@@ -42,6 +42,7 @@ public final class LsposedDbPatch {
 
     /** 旧库：用 mid 关联 scope。 */
     private static void patchV1(SQLiteDatabase db) {
+        // 旧库不做幂等检查（结构复杂，INSERT OR REPLACE 本身幂等影响较小）
         if (hasColumn(db, "modules", "automatic_add")) {
             db.execSQL("UPDATE modules SET automatic_add=0 WHERE module_pkg_name=?",
                     new String[]{MODULE});
@@ -49,6 +50,15 @@ public final class LsposedDbPatch {
         if (hasColumn(db, "modules", "enabled")) {
             db.execSQL("UPDATE modules SET enabled=1 WHERE module_pkg_name=?",
                     new String[]{MODULE});
+        }
+        // 同步 apk_path：重装后路径变化，LSPosed 读旧路径无法加载模块
+        if (hasColumn(db, "modules", "apk_path")) {
+            String apkPath = getOwnApkPath();
+            if (apkPath != null) {
+                db.execSQL("UPDATE modules SET apk_path=? WHERE module_pkg_name=?",
+                        new String[]{apkPath, MODULE});
+                System.out.println("LsposedDbPatch updated apk_path=" + apkPath);
+            }
         }
         if (hasColumn(db, "scope", "mid")) {
             db.execSQL(
@@ -66,25 +76,103 @@ public final class LsposedDbPatch {
 
     /** LSPosed 2.x：启用写 modules_state，作用域写 module_pkg_name。 */
     private static void patchV2(SQLiteDatabase db) {
+        // 无论 scope 是否一致，先同步 apk_path（重装后路径变化，LSPosed 读旧路径无法加载模块）
+        if (hasColumn(db, "modules", "apk_path")) {
+            String apkPath = getOwnApkPath();
+            if (apkPath != null) {
+                db.execSQL("UPDATE modules SET apk_path=? WHERE module_pkg_name=?",
+                        new String[]{apkPath, MODULE});
+                System.out.println("LsposedDbPatch V2 updated apk_path=" + apkPath);
+            }
+        }
+
+        // ── 幂等检查：scope 已完全一致时不再写 scope，避免 LSPosed 误判 scope 变化触发软重启 ──
+        if (scopeAlreadyCorrect(db)) {
+            System.out.println("LsposedDbPatch V2 scope already correct, skip");
+            return;
+        }
         db.execSQL(
                 "INSERT OR REPLACE INTO modules_state"
                         + "(module_pkg_name, user_id, enabled, scope_request_blocked) "
                         + "VALUES (?, 0, 1, 0)",
                 new String[]{MODULE});
-        db.execSQL(
-                "DELETE FROM scope WHERE module_pkg_name=? AND app_pkg_name=?",
-                new String[]{MODULE, "system"});
+        // 清掉所有旧 scope 记录（包括历史银行包），再精确写入当前目标
+        db.execSQL("DELETE FROM scope WHERE module_pkg_name=? AND user_id=0",
+                new String[]{MODULE});
         for (String pkg : YouzengConfig.autoAddScopePackages()) {
             db.execSQL(
-                    "INSERT OR REPLACE INTO scope(module_pkg_name, app_pkg_name, user_id) "
+                    "INSERT INTO scope(module_pkg_name, app_pkg_name, user_id) "
                             + "VALUES (?, ?, 0)",
                     new String[]{MODULE, pkg});
         }
-        // 系统框架 (android)：用于延长 DexHelper 壳初始化期间的 ANR 超时
         db.execSQL(
-                "INSERT OR REPLACE INTO scope(module_pkg_name, app_pkg_name, user_id) "
+                "INSERT INTO scope(module_pkg_name, app_pkg_name, user_id) "
                         + "VALUES (?, 'android', 0)",
                 new String[]{MODULE});
+    }
+
+    /**
+     * 检查当前 DB 里的 scope 是否已经与期望完全一致。
+     * 返回 true 时跳过写入，避免不必要的 scope 变化通知触发 LSPosed 软重启。
+     */
+    private static boolean scopeAlreadyCorrect(SQLiteDatabase db) {
+        try {
+            // 1. 模块必须已启用
+            Cursor state = db.rawQuery(
+                    "SELECT enabled FROM modules_state WHERE module_pkg_name=? AND user_id=0 LIMIT 1",
+                    new String[]{MODULE});
+            try {
+                if (!state.moveToFirst()) return false;
+                if (state.getInt(0) != 1) return false;
+            } finally {
+                state.close();
+            }
+
+            // 2. 期望的 scope 列表 = autoAddScopePackages + "android"
+            java.util.Set<String> expected = new java.util.HashSet<>(
+                    java.util.Arrays.asList(YouzengConfig.autoAddScopePackages()));
+            expected.add("android");
+
+            // 3. 读取现有 scope
+            Cursor scope = db.rawQuery(
+                    "SELECT app_pkg_name FROM scope WHERE module_pkg_name=? AND user_id=0",
+                    new String[]{MODULE});
+            java.util.Set<String> actual = new java.util.HashSet<>();
+            try {
+                while (scope.moveToNext()) {
+                    actual.add(scope.getString(0));
+                }
+            } finally {
+                scope.close();
+            }
+
+            return expected.equals(actual);
+        } catch (Throwable t) {
+            return false; // 查询出错时保守地执行写入
+        }
+    }
+
+    /** 读取自身 APK 路径（执行 `cmd package path <pkg>` 命令），供 apk_path 更新用。 */
+    private static String getOwnApkPath() {
+        try {
+            // `cmd package path com.youzeng` 输出: "package:/data/app/.../base.apk"
+            java.lang.ProcessBuilder pb = new java.lang.ProcessBuilder(
+                    "/system/bin/cmd", "package", "path", MODULE);
+            pb.redirectErrorStream(true);
+            java.lang.Process proc = pb.start();
+            proc.waitFor();
+            java.io.InputStream is = proc.getInputStream();
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            byte[] tmp = new byte[512];
+            int n;
+            while ((n = is.read(tmp)) != -1) baos.write(tmp, 0, n);
+            String out = baos.toString("UTF-8").trim();
+            if (out.startsWith("package:")) {
+                String path = out.substring("package:".length()).trim();
+                if (!path.isEmpty()) return path;
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static boolean moduleRegistered(SQLiteDatabase db) {
